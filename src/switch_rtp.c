@@ -459,6 +459,8 @@ typedef struct {
 	switch_rtp_inject_dos_packet_t stun;
 	switch_rtp_inject_dos_packet_t unknown;
 	uint16_t packet_not_advertised_reject_thr;
+	/* Datagrams rejected by the admission checks; wraps, only differences are meaningful. */
+	uint32_t rejected;
 } switch_rtp_inject_dos_t;
 
 #define RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN 5
@@ -8397,6 +8399,7 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_receive_once(switch_rtp_t *rtp_se
 	int32_t fdr = 0;
 	switch_time_t deadline;
 	switch_bool_t got_any = SWITCH_FALSE;
+	uint32_t rejected_before;
 
 	if (!rtp_session || !result || !switch_rtp_ready(rtp_session) || !rtp_session->read_pollfd) {
 		return SWITCH_STATUS_FALSE;
@@ -8405,11 +8408,13 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_receive_once(switch_rtp_t *rtp_se
 	memset(result, 0, sizeof(*result));
 	deadline = switch_micro_time_now() + (switch_time_t)timeout_ms * 1000;
 	READ_INC(rtp_session);
+	rejected_before = rtp_session->inject_dos.rejected;
 
 	/* Wait up to timeout_ms for the first datagram, then keep reading what arrives within 50ms of
 	 * that first read. The bound applies to the waits between reads only: read_rtp_packet() may
 	 * wait internally after consuming a DTLS or STUN datagram, within its own read limits.
-	 * Classification is only reported for datagrams it returns on (RTP, RTCP, drops). */
+	 * Classification is only reported for datagrams it returns on (RTP, RTCP); rejected
+	 * datagrams are counted in result->rejected. */
 	for (;;) {
 		switch_time_t now = switch_micro_time_now();
 
@@ -8444,6 +8449,7 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_receive_once(switch_rtp_t *rtp_se
 	}
 
 	result->autoadj = switch_rtp_test_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ) ? SWITCH_TRUE : SWITCH_FALSE;
+	result->rejected = rtp_session->inject_dos.rejected - rejected_before;
 	result->rtp_dos_count = rtp_session->inject_dos.rtp.count;
 	result->dtls_dos_count = rtp_session->inject_dos.dtls.count;
 	result->stun_dos_count = rtp_session->inject_dos.stun.count;
@@ -12178,6 +12184,16 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 	rtp_session->has_dtls = 0;
 	memset(&rtp_session->last_rtp_hdr, 0, sizeof(rtp_session->last_rtp_hdr));
 
+	if (rejected_packets) {
+		/* A rejected DTLS record must not stay attached to the next datagram. */
+		switch_mutex_lock(rtp_session->ice_mutex);
+		if (rtp_session->dtls) {
+			rtp_session->dtls->bytes = 0;
+			rtp_session->dtls->data = NULL;
+		}
+		switch_mutex_unlock(rtp_session->ice_mutex);
+	}
+
 	if (poll_status == SWITCH_STATUS_SUCCESS) {
 		status = switch_socket_recvfrom(rtp_session->from_addr, rtp_session->sock_input, 0, (void *) &rtp_session->recv_msg, bytes);
 	} else {
@@ -12260,9 +12276,7 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 					}
 					packet = rtp_session->has_rtp ? &rtp_session->inject_dos.rtp : &rtp_session->inject_dos.rtcp;
 					switch_rtp_inject_dos_check(rtp_session, packet, SWITCH_FALSE);
-					switch_rtp_inject_dos_wipe_recv_msg(rtp_session, bytes);
-
-					return SWITCH_STATUS_NOOP;
+					goto inject_dos_reject;
 				}
 
 				if (rtp_session->has_dtls && using_ice(rtp_session)) {
@@ -12316,24 +12330,18 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 						goto done_inject_dos_checks;
 					}
 
-					switch_rtp_inject_dos_wipe_recv_msg(rtp_session, bytes);
-
-					return SWITCH_STATUS_NOOP;
+					goto inject_dos_reject;
 				} else if (rtp_session->has_dtls || rtp_session->has_ice) {
 					/* we don't expect STUN/DTLS if not using ICE. Ignore it! */
 					packet = rtp_session->has_dtls ? &rtp_session->inject_dos.dtls : &rtp_session->inject_dos.stun;
 					switch_rtp_inject_dos_check(rtp_session, packet, SWITCH_FALSE);
-					switch_rtp_inject_dos_wipe_recv_msg(rtp_session, bytes);
-
-					return SWITCH_STATUS_NOOP;
+					goto inject_dos_reject;
 				}
 
 				if (!rtp_session->has_rtp && !rtp_session->has_rtcp) {
 					/* we don't want any other non-rtp packet at all. Ignore it! */
 					switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.unknown, SWITCH_FALSE);
-					switch_rtp_inject_dos_wipe_recv_msg(rtp_session, bytes);
-
-					return SWITCH_STATUS_NOOP;
+					goto inject_dos_reject;
 				}
 			}
 
@@ -12348,10 +12356,8 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 					int src_pppt = switch_rtp_inject_auto_adj_check(rtp_session, &rtp_session->inject_dos.rtp, rtp_session->from_host_str);
 
 					if (src_pppt >= rtp_session->inject_dos.packet_not_advertised_reject_thr) {
-						switch_rtp_inject_dos_wipe_recv_msg(rtp_session, bytes);
 						switch_cond_next();
-
-						return SWITCH_STATUS_NOOP;
+						goto inject_dos_reject;
 					}
 				}
 			}
@@ -12490,19 +12496,35 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 				}
 			}
 		}
-	} else if (!switch_cmp_addr(rtp_session->from_addr, rtp_session->remote_addr, SWITCH_FALSE) &&
-				!switch_rtp_test_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ) &&
-				switch_core_timer_check(&rtp_session->timer, SWITCH_FALSE) == SWITCH_STATUS_FALSE) {
-			/**
-			* nothing has been read from socket. We are not in auto-adjustment window anymore
-			* and previous packet did not belong to us.
-			* Don't process further (esp. don't generate CNG further along the path for RTP).
-			* Come back right away and check for more malicious packets (for no longer than one timer step)
-			* because it can be some villain hitting us!
-			**/
-			switch_cond_next();
+	}
 
-		return SWITCH_STATUS_NOOP;
+	goto done_inject_dos_checks;
+
+ inject_dos_reject:
+	/* Consume a rejected datagram the way a rejected payload type is consumed: read what is
+	 * already queued, within the same per-call budget, and otherwise finish as an empty read so
+	 * the caller's timing, RTCP and ICE service still run for this cycle. */
+	switch_rtp_inject_dos_wipe_recv_msg(rtp_session, bytes);
+	rtp_session->inject_dos.rejected++;
+	if (rtp_session->has_dtls) {
+		switch_mutex_lock(rtp_session->ice_mutex);
+		if (rtp_session->dtls) {
+			rtp_session->dtls->bytes = 0;
+			rtp_session->dtls->data = NULL;
+		}
+		switch_mutex_unlock(rtp_session->ice_mutex);
+	}
+	rtp_session->has_rtp = 0;
+	rtp_session->has_ice = 0;
+	rtp_session->has_rtcp = 0;
+	rtp_session->has_dtls = 0;
+
+	if (++rejected_packets < RTP_MAX_REJECTED_PACKETS_PER_READ && rtp_session->read_pollfd) {
+		int fdr = 0;
+		switch_status_t rejected_poll_status = switch_poll(rtp_session->read_pollfd, 1, &fdr, 0);
+
+		if (rejected_poll_status == SWITCH_STATUS_SUCCESS) goto recv_again;
+		if (retry_rejected && rejected_poll_status == SWITCH_STATUS_TIMEOUT) *retry_rejected = SWITCH_TRUE;
 	}
 
  done_inject_dos_checks:
@@ -14043,6 +14065,8 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 			rtp_session->read_pollfd) {
 
 			if (rtp_session->jb && !rtp_session->pause_jb && jb_valid(rtp_session)) {
+				uint32_t drain_rejected = rtp_session->inject_dos.rejected;
+
 				while (switch_rtp_ready(rtp_session) && switch_poll(rtp_session->read_pollfd, 1, &fdr, 0) == SWITCH_STATUS_SUCCESS) {
 					status = read_rtp_packet(rtp_session, &bytes, flags, pmapP, SWITCH_STATUS_SUCCESS, SWITCH_FALSE, NULL);
 
@@ -14067,6 +14091,12 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 						read_pretriggered = 1;
 						break;
 					}
+
+					/* After this read's own result is handled: a sender that keeps the socket
+					 * readable with rejected datagrams must not keep this drain going. */
+					if (rtp_session->inject_dos.rejected - drain_rejected >= RTP_MAX_REJECTED_PACKETS_PER_READ) {
+						break;
+					}
 				}
 
 			} else if ((rtp_session->flags[SWITCH_RTP_FLAG_AUTOFLUSH] || rtp_session->flags[SWITCH_RTP_FLAG_STICKY_FLUSH])) {
@@ -14076,10 +14106,6 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 					if (status == SWITCH_STATUS_GENERR) {
 						ret = -1;
 						goto end;
-					}
-
-					if (status == SWITCH_STATUS_NOOP) {
-						continue;
 					}
 
 					if ((*flags & SFF_RTCP)) {
@@ -14256,10 +14282,6 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 				if (status == SWITCH_STATUS_GENERR) {
 					ret = -1;
 					goto end;
-				}
-
-				if (status == SWITCH_STATUS_NOOP) {
-					goto recvfrom;
 				}
 
 				if (rtp_session->max_missed_packets && read_loops == 1 && !rtp_session->flags[SWITCH_RTP_FLAG_VIDEO] &&

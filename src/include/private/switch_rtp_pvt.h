@@ -181,6 +181,7 @@ typedef struct {
 	switch_bool_t has_dtls;
 	switch_bool_t autoadj;
 	int inbound_media_idx;
+	uint32_t rejected;
 	int rtp_dos_count;
 	int dtls_dos_count;
 	int stun_dos_count;

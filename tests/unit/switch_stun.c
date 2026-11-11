@@ -2808,8 +2808,36 @@ FST_TEARDOWN_END()
 			ctx.rtp = switch_rtp_new(rx_host, 26300, rx_host, 26302, TEST_PT, 160, 20000, flags, NULL, &err, pool);
 			if (!fst_check(ctx.rtp != NULL)) goto reset_reader_cleanup;
 			if (!fst_check(switch_rtp_activate_rtcp(ctx.rtp, 100, 26302, SWITCH_TRUE) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
-			if (!fst_check(switch_socket_create(&ctx.sender, AF_INET, SOCK_DGRAM, 0, pool) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
 			if (!fst_check(switch_sockaddr_info_get(&ctx.target, rx_host, SWITCH_UNSPEC, 26300, 0, pool) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
+			{
+				/* Control: receiver reports from a port other than the remote one are rejected
+				 * before they reach RTCP processing. */
+				switch_socket_t *foreign = NULL;
+				switch_rtp_pvt_receive_result_t rx;
+				uint8_t rr[32] = { 0x81, 201, 0, 7, 0x12, 0x34, 0x56, 0x78 };
+				uint32_t report_ssrc = htonl(switch_rtp_get_ssrc(ctx.rtp));
+				switch_size_t len;
+
+				memcpy(rr + 8, &report_ssrc, sizeof(report_ssrc));
+				if (!fst_check(switch_socket_create(&foreign, AF_INET, SOCK_DGRAM, 0, pool) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
+				len = sizeof(rr);
+				switch_socket_sendto(foreign, ctx.target, 0, (char *)rr, &len);
+				memset(&rx, 0, sizeof(rx));
+				fst_check(switch_rtp_pvt_receive_once(ctx.rtp, 1000, &rx) == SWITCH_STATUS_SUCCESS);
+				switch_socket_close(foreign);
+				fst_check(rx.rejected == 1);
+				memset(&report, 0, sizeof(report));
+				fst_check(!(switch_rtcp_zerocopy_read_frame(ctx.rtp, &report) == SWITCH_STATUS_SUCCESS && report.report_count));
+			}
+			{
+				/* The reports the reader must see come from the remote address. */
+				switch_sockaddr_t *sender_addr = NULL;
+
+				if (!fst_check(switch_socket_create(&ctx.sender, AF_INET, SOCK_DGRAM, 0, pool) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
+				if (!fst_check(switch_socket_opt_set(ctx.sender, SWITCH_SO_REUSEADDR, 1) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
+				if (!fst_check(switch_sockaddr_info_get(&sender_addr, rx_host, SWITCH_UNSPEC, 26302, 0, pool) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
+				if (!fst_check(switch_socket_bind(ctx.sender, sender_addr) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
+			}
 			if (!fst_check(switch_threadattr_create(&attr, pool) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
 			switch_atomic_set(&ctx.running, 1);
 			if (!fst_check(switch_thread_create(&sender, attr, send_control_only, &ctx, pool) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
