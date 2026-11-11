@@ -172,6 +172,20 @@ typedef struct {
 	uint8_t ice_selected_pair_check_count;
 } switch_rtp_pvt_transport_snapshot_t;
 
+typedef struct {
+	switch_status_t status;
+	switch_size_t bytes;
+	switch_bool_t has_rtp;
+	switch_bool_t has_rtcp;
+	switch_bool_t has_ice;
+	switch_bool_t has_dtls;
+	switch_bool_t autoadj;
+	int inbound_media_idx;
+	int rtp_dos_count;
+	int dtls_dos_count;
+	int stun_dos_count;
+} switch_rtp_pvt_receive_result_t;
+
 typedef enum {
 	SWITCH_RTP_PVT_DTLS_RESTART_RESET = 0,
 	SWITCH_RTP_PVT_DTLS_RESTART_PRESERVE,
@@ -252,6 +266,8 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_dtls_step(switch_rtp_t *rtp_sessi
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_dtls_input_from(switch_rtp_t *rtp_session,
 	dtls_type_t type, const char *host, switch_port_t port, const void *input, switch_size_t input_len);
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_dtls_timer_tick(switch_rtp_t *rtp_session, dtls_type_t type);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_receive_once(switch_rtp_t *rtp_session, uint32_t timeout_ms,
+	switch_rtp_pvt_receive_result_t *result);
 SWITCH_DECLARE(switch_bool_t) switch_rtp_pvt_should_preserve_active_dtls_tuple(switch_sockaddr_t *current_addr,
 	switch_sockaddr_t *handshake_peer_addr, dtls_state_t dtls_state, switch_bool_t handshake_peer_set, switch_bool_t is_rtcp);
 SWITCH_DECLARE(switch_bool_t) switch_rtp_pvt_ice_selection_complete(const ice_t *ice, switch_bool_t rtcp_muxed);

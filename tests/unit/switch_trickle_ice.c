@@ -559,7 +559,7 @@ typedef struct review_regression_session_owner_s {
 } review_regression_session_owner_t;
 
 #define REVIEW_REGRESSION_MAX_SESSIONS 2
-#define REVIEW_REGRESSION_MAX_SOCKETS 1
+#define REVIEW_REGRESSION_MAX_SOCKETS 4
 #define REVIEW_REGRESSION_MAX_ALLOCATIONS 21
 
 typedef struct review_regression_owner_s {
@@ -591,6 +591,69 @@ static void review_regression_owner_adopt_socket(int socket_fd)
 	switch_assert(socket_fd >= 0);
 	switch_assert(review_regression_owner.socket_count < REVIEW_REGRESSION_MAX_SOCKETS);
 	review_regression_owner.sockets[review_regression_owner.socket_count++] = socket_fd;
+}
+
+static void review_regression_owner_close_socket(int socket_fd)
+{
+	switch_size_t i;
+
+	for (i = 0; i < review_regression_owner.socket_count; ++i) {
+		if (review_regression_owner.sockets[i] == socket_fd) {
+			review_regression_owner.sockets[i] =
+				review_regression_owner.sockets[--review_regression_owner.socket_count];
+			break;
+		}
+	}
+	if (socket_fd >= 0) {
+		close(socket_fd);
+	}
+}
+
+/* Bind a loopback UDP socket owned by the test owner, so an aborted check still closes it. */
+static int bind_owned_udp_fd(switch_port_t port)
+{
+	int socket_fd = bind_udp_sink_fd(port);
+
+	if (socket_fd >= 0) {
+		review_regression_owner_adopt_socket(socket_fd);
+	}
+	return socket_fd;
+}
+
+/* A syntactically framed DTLS handshake record with a meaningless body. */
+static switch_size_t build_junk_dtls_record(uint8_t *buf, switch_size_t capacity)
+{
+	static const uint8_t record[] = { 22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0x2a, 0, 4, 0xde, 0xad, 0xbe, 0xef };
+
+	if (!buf || capacity < sizeof(record)) {
+		return 0;
+	}
+	memcpy(buf, record, sizeof(record));
+	return sizeof(record);
+}
+
+/* Send one junk DTLS record from a loopback port and read it through the session's receive path. */
+static switch_status_t receive_junk_dtls_from(switch_rtp_t *rtp, switch_port_t from_port,
+	switch_rtp_pvt_receive_result_t *rx)
+{
+	uint8_t record[32];
+	switch_size_t record_len = build_junk_dtls_record(record, sizeof(record));
+	int socket_fd;
+	switch_status_t status;
+
+	if (!rtp || !rx || !record_len) {
+		return SWITCH_STATUS_FALSE;
+	}
+	socket_fd = bind_owned_udp_fd(from_port);
+	if (socket_fd < 0) {
+		return SWITCH_STATUS_FALSE;
+	}
+	status = send_udp_packet_fd(socket_fd, switch_rtp_get_local_port(rtp), record, record_len);
+	if (status == SWITCH_STATUS_SUCCESS) {
+		status = switch_rtp_pvt_receive_once(rtp, 1000, rx);
+	}
+	review_regression_owner_close_socket(socket_fd);
+	return status;
 }
 
 static void review_regression_owner_adopt_allocation(void *allocation)
@@ -3205,6 +3268,22 @@ FCT_BGN()
 				fst_requires(reverse_ice_username(initial_ice_user, initial_incoming_user,
 					sizeof(initial_incoming_user)) == SWITCH_STATUS_SUCCESS);
 
+				{
+					/* Pre-READY foreign DTLS input reaches the DTLS association (no receive-filter
+					 * drop) and a junk record from an unknown tuple does not disturb the handshake. */
+					switch_rtp_pvt_receive_result_t junk_rx;
+					switch_rtp_pvt_transport_snapshot_t after_junk;
+
+					fst_requires(receive_junk_dtls_from(rtp, (switch_port_t)(18480 + role_case),
+						&junk_rx) == SWITCH_STATUS_SUCCESS);
+					fst_check(junk_rx.dtls_dos_count == 0);
+					fst_requires(switch_rtp_pvt_get_transport_snapshot(rtp, IPR_RTP, &after_junk) ==
+						SWITCH_STATUS_SUCCESS);
+					fst_check(after_junk.dtls_state == DS_HANDSHAKE);
+					fst_check(after_junk.dtls_context == before.dtls_context);
+					fst_check(after_junk.dtls_ssl == before.dtls_ssl);
+				}
+
 				switch_core_media_clear_ice(session);
 				switch_channel_set_flag(channel, CF_REINVITE);
 				match = switch_core_media_negotiate_sdp(session, restart_sdp, &proceed, SDP_OFFER);
@@ -3228,6 +3307,31 @@ FCT_BGN()
 				fst_requires(status == SWITCH_STATUS_SUCCESS);
 				fst_check_string_equals(after_sdp_host, before_host);
 				fst_check(after_sdp_port == before_port);
+
+				{
+					/* While the restart waits for an authenticated nomination, DTLS from the new
+					 * candidate and from an unknown tuple reaches the DTLS association, which
+					 * refuses it: nothing is dropped by the receive filter and the preserved
+					 * association, its pending state and deadline are unchanged. */
+					switch_rtp_pvt_receive_result_t pending_rx;
+					switch_rtp_pvt_transport_snapshot_t after_pending_input;
+					switch_port_t pending_ports[2];
+					int port_idx;
+
+					pending_ports[0] = 18216;
+					pending_ports[1] = (switch_port_t)(18482 + role_case);
+					for (port_idx = 0; port_idx < 2; ++port_idx) {
+						fst_requires(receive_junk_dtls_from(rtp, pending_ports[port_idx],
+							&pending_rx) == SWITCH_STATUS_SUCCESS);
+						fst_check(pending_rx.dtls_dos_count == 0);
+						fst_requires(switch_rtp_pvt_get_transport_snapshot(rtp, IPR_RTP,
+							&after_pending_input) == SWITCH_STATUS_SUCCESS);
+						fst_check(after_pending_input.dtls_state == DS_HANDSHAKE);
+						fst_check(after_pending_input.dtls_ssl == before.dtls_ssl);
+						fst_check(after_pending_input.dtls_restart_pending == SWITCH_TRUE);
+						fst_check(after_pending_input.dtls_restart_deadline_us == first_restart_deadline_us);
+					}
+				}
 
 				switch_core_media_clear_ice(session);
 				switch_channel_set_flag(channel, CF_REINVITE);
@@ -3927,11 +4031,87 @@ FCT_BGN()
 				fst_check(target_repeated.dtls_restart_deadline_us ==
 					target_migrated.dtls_restart_deadline_us);
 
-				if (recovery_case == 0) {
-					status = switch_rtp_pvt_dtls_input_from(target_rtp, DTLS_TYPE_RTP,
-						"127.0.0.1", role_case == 0 ? restart_port : target_port,
-						duplicate_peer_flight, duplicate_peer_flight_len);
+				{
+					/* RTP from a known candidate that is not the current tuple is dropped on an
+					 * established call, but still recorded as media from that candidate: the
+					 * mid-call nomination checks use it as evidence. */
+					switch_rtp_pvt_receive_result_t media_rx;
+					uint8_t media_packet[172];
+					switch_port_t media_local_port = switch_rtp_get_local_port(target_rtp);
+					int media_fd = bind_owned_udp_fd(failover_port);
+
+					fst_requires(media_local_port != 0 && media_fd >= 0);
+					memset(media_packet, 0, sizeof(media_packet));
+					media_packet[0] = 0x80;
+					media_packet[1] = 0;
+					media_packet[3] = 1;
+					media_packet[11] = 0x2a;
+					{
+						int stray_fd = bind_owned_udp_fd((switch_port_t)(18495 + (role_case * 2) + recovery_case));
+
+						fst_requires(stray_fd >= 0);
+						fst_requires(send_udp_packet_fd(stray_fd, media_local_port, media_packet,
+							sizeof(media_packet)) == SWITCH_STATUS_SUCCESS);
+						status = switch_rtp_pvt_receive_once(target_rtp, 1000, &media_rx);
+						review_regression_owner_close_socket(stray_fd);
+						fst_requires(status == SWITCH_STATUS_SUCCESS);
+						fst_check(media_rx.has_rtp == SWITCH_TRUE);
+						fst_check(media_rx.status == SWITCH_STATUS_NOOP);
+						fst_check(media_rx.inbound_media_idx == -1);
+					}
+					fst_requires(send_udp_packet_fd(media_fd, media_local_port, media_packet,
+						sizeof(media_packet)) == SWITCH_STATUS_SUCCESS);
+					status = switch_rtp_pvt_receive_once(target_rtp, 1000, &media_rx);
+					review_regression_owner_close_socket(media_fd);
 					fst_requires(status == SWITCH_STATUS_SUCCESS);
+					fst_requires(media_rx.autoadj == SWITCH_FALSE);
+					fst_check(media_rx.has_rtp == SWITCH_TRUE);
+					fst_check(media_rx.status == SWITCH_STATUS_NOOP);
+					fst_check(media_rx.rtp_dos_count > 0);
+					fst_check(media_rx.inbound_media_idx > -1);
+				}
+
+				if (recovery_case == 0) {
+					/* Deliver the duplicate flight as real datagrams through the receive path.
+					 * The receive filter must leave tuple decisions to the DTLS association
+					 * (no receive-filter DTLS drop is counted): an unknown tuple is refused
+					 * there (no replayed flight, state unchanged), the current tuple (role 0)
+					 * and the previous tuple inside its bounded window (role 1, no longer on
+					 * the candidate list) are accepted and replay the flight. */
+					switch_rtp_pvt_receive_result_t rx;
+					switch_rtp_pvt_transport_snapshot_t target_unknown;
+					switch_port_t target_local_port = switch_rtp_get_local_port(target_rtp);
+					int unknown_fd = bind_owned_udp_fd((switch_port_t)(18490 + role_case));
+					int tuple_fd = role_case == 0 ? replay_sink_fd : bind_owned_udp_fd(target_port);
+
+					fst_requires(target_local_port != 0);
+					fst_requires(unknown_fd >= 0 && tuple_fd >= 0);
+
+					fst_requires(send_udp_packet_fd(unknown_fd, target_local_port,
+						duplicate_peer_flight, duplicate_peer_flight_len) == SWITCH_STATUS_SUCCESS);
+					status = switch_rtp_pvt_receive_once(target_rtp, 1000, &rx);
+					review_regression_owner_close_socket(unknown_fd);
+					fst_requires(status == SWITCH_STATUS_SUCCESS);
+					fst_check(rx.dtls_dos_count == 0);
+					status = recv_udp_flight_fd(replay_sink_fd, replayed_target_flight,
+						sizeof(replayed_target_flight), &replayed_target_flight_len);
+					fst_check(status == SWITCH_STATUS_TIMEOUT);
+					fst_requires(switch_rtp_pvt_get_transport_snapshot(target_rtp, IPR_RTP,
+						&target_unknown) == SWITCH_STATUS_SUCCESS);
+					fst_check(target_unknown.dtls_state == target_migrated.dtls_state);
+					fst_check(target_unknown.dtls_remote_port == target_migrated.dtls_remote_port);
+					fst_check(target_unknown.dtls_restart_deadline_us ==
+						target_migrated.dtls_restart_deadline_us);
+					replayed_target_flight_len = 0;
+
+					fst_requires(send_udp_packet_fd(tuple_fd, target_local_port,
+						duplicate_peer_flight, duplicate_peer_flight_len) == SWITCH_STATUS_SUCCESS);
+					status = switch_rtp_pvt_receive_once(target_rtp, 1000, &rx);
+					if (tuple_fd != replay_sink_fd) {
+						review_regression_owner_close_socket(tuple_fd);
+					}
+					fst_requires(status == SWITCH_STATUS_SUCCESS);
+					fst_check(rx.dtls_dos_count == 0);
 					status = recv_udp_flight_fd(replay_sink_fd, replayed_target_flight,
 						sizeof(replayed_target_flight), &replayed_target_flight_len);
 					fst_requires(status == SWITCH_STATUS_SUCCESS && replayed_target_flight_len > 0);
@@ -4083,9 +4263,20 @@ FCT_BGN()
 				fst_check(target_failover.ice_ready == SWITCH_TRUE);
 				fst_check(target_failover.ice_rready == SWITCH_TRUE);
 				replayed_target_flight_len = 0;
-				status = switch_rtp_pvt_dtls_input_from(target_rtp, DTLS_TYPE_RTP, "127.0.0.1",
-					target_port, duplicate_peer_flight, duplicate_peer_flight_len);
-				fst_requires(status == SWITCH_STATUS_SUCCESS);
+				{
+					/* The previous tuple after its window closed, as a real datagram: it passes the
+					 * receive filter (no drop counted) and the DTLS association refuses it. */
+					switch_rtp_pvt_receive_result_t expired_rx;
+					int expired_fd = bind_owned_udp_fd(target_port);
+
+					fst_requires(expired_fd >= 0);
+					fst_requires(send_udp_packet_fd(expired_fd, switch_rtp_get_local_port(target_rtp),
+						duplicate_peer_flight, duplicate_peer_flight_len) == SWITCH_STATUS_SUCCESS);
+					status = switch_rtp_pvt_receive_once(target_rtp, 1000, &expired_rx);
+					review_regression_owner_close_socket(expired_fd);
+					fst_requires(status == SWITCH_STATUS_SUCCESS);
+					fst_check(expired_rx.dtls_dos_count == 0);
+				}
 				status = recv_udp_flight_fd(replay_sink_fd, replayed_target_flight,
 					sizeof(replayed_target_flight), &replayed_target_flight_len);
 				fst_check(status == SWITCH_STATUS_TIMEOUT);

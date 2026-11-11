@@ -8384,6 +8384,79 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_dtls_input_from(switch_rtp_t *rtp
 	return state_result < 0 ? SWITCH_STATUS_FALSE : SWITCH_STATUS_SUCCESS;
 }
 
+static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t *bytes, switch_frame_flag_t *flags,
+									   payload_map_t **pmapP, switch_status_t poll_status, switch_bool_t return_jb_packet,
+									   switch_bool_t *retry_rejected);
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_receive_once(switch_rtp_t *rtp_session, uint32_t timeout_ms,
+	switch_rtp_pvt_receive_result_t *result)
+{
+	switch_size_t bytes = 0;
+	switch_frame_flag_t flags = 0;
+	payload_map_t *pmap = NULL;
+	int32_t fdr = 0;
+	switch_time_t deadline;
+	switch_bool_t got_any = SWITCH_FALSE;
+
+	if (!rtp_session || !result || !switch_rtp_ready(rtp_session) || !rtp_session->read_pollfd) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	memset(result, 0, sizeof(*result));
+	deadline = switch_micro_time_now() + (switch_time_t)timeout_ms * 1000;
+	READ_INC(rtp_session);
+
+	/* Wait up to timeout_ms for the first datagram, then keep reading what arrives within 50ms of
+	 * that first read. The bound applies to the waits between reads only: read_rtp_packet() may
+	 * wait internally after consuming a DTLS or STUN datagram, within its own read limits.
+	 * Classification is only reported for datagrams it returns on (RTP, RTCP, drops). */
+	for (;;) {
+		switch_time_t now = switch_micro_time_now();
+
+		if (now >= deadline || switch_poll(rtp_session->read_pollfd, 1, &fdr, deadline - now) != SWITCH_STATUS_SUCCESS) {
+			break;
+		}
+
+		bytes = 0;
+		flags = 0;
+		if (!got_any) {
+			switch_time_t drain_end = switch_micro_time_now() + 50000;
+
+			if (drain_end < deadline) {
+				deadline = drain_end;
+			}
+			got_any = SWITCH_TRUE;
+		}
+		result->status = read_rtp_packet(rtp_session, &bytes, &flags, &pmap, SWITCH_STATUS_SUCCESS, SWITCH_FALSE, NULL);
+		result->bytes = bytes;
+		if (rtp_session->has_rtp) result->has_rtp = SWITCH_TRUE;
+		if (rtp_session->has_rtcp) result->has_rtcp = SWITCH_TRUE;
+		if (rtp_session->has_ice) result->has_ice = SWITCH_TRUE;
+		if (rtp_session->has_dtls) result->has_dtls = SWITCH_TRUE;
+		if (result->status == SWITCH_STATUS_GENERR) {
+			break;
+		}
+	}
+
+	if (!got_any) {
+		READ_DEC(rtp_session);
+		return SWITCH_STATUS_TIMEOUT;
+	}
+
+	result->autoadj = switch_rtp_test_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ) ? SWITCH_TRUE : SWITCH_FALSE;
+	result->rtp_dos_count = rtp_session->inject_dos.rtp.count;
+	result->dtls_dos_count = rtp_session->inject_dos.dtls.count;
+	result->stun_dos_count = rtp_session->inject_dos.stun.count;
+
+	switch_mutex_lock(rtp_session->ice_mutex);
+	result->inbound_media_idx = rtp_session->ice.inbound_media_idx;
+	switch_mutex_unlock(rtp_session->ice_mutex);
+
+	READ_DEC(rtp_session);
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_dtls_timer_tick(switch_rtp_t *rtp_session, dtls_type_t type)
 {
 	switch_dtls_t *dtls;
@@ -12178,6 +12251,13 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 
 				if ((rtp_session->has_rtp || rtp_session->has_rtcp) && !switch_rtp_test_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ)) {
 					/* it's RTP or RTCP (rtcpmux) packet and we aren't in auto-adjustment window anymore. Ignore it! */
+					if (rtp_session->has_rtp && rtp_session->ice.ice_user) {
+						/* The packet is dropped, but media arriving from a known candidate is still
+						 * evidence for an authenticated mid-call nomination of that candidate. */
+						switch_mutex_lock(rtp_session->ice_mutex);
+						ice_track_inbound_media_candidate(&rtp_session->ice, rtp_session->from_addr);
+						switch_mutex_unlock(rtp_session->ice_mutex);
+					}
 					packet = rtp_session->has_rtp ? &rtp_session->inject_dos.rtp : &rtp_session->inject_dos.rtcp;
 					switch_rtp_inject_dos_check(rtp_session, packet, SWITCH_FALSE);
 					switch_rtp_inject_dos_wipe_recv_msg(rtp_session, bytes);
@@ -12185,7 +12265,14 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 					return SWITCH_STATUS_NOOP;
 				}
 
-				if ((rtp_session->has_dtls || rtp_session->has_ice) && using_ice(rtp_session)) {
+				if (rtp_session->has_dtls && using_ice(rtp_session)) {
+					/* do_dtls() decides which tuples may feed the DTLS association: the current and
+					 * nominated ones, and the previous tuple for a bounded time after an ICE restart,
+					 * which is no longer on the candidate list. */
+					goto done_inject_dos_checks;
+				}
+
+				if (rtp_session->has_ice && using_ice(rtp_session)) {
 						/**
 						* check if this packet is being sourced from any of the ICE candidate,
 						* which currently exists on the ICE cand list.
@@ -12217,38 +12304,21 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 						goto done_inject_dos_checks;
 					}
 
-					if (rtp_session->has_dtls) {
-							/**
-							* further along the path, we only accept DTLS from ICE candidate, which currently
-							* exists on the ICE candidates list. We couldn't find this one, so it must be either
-							* malicious one or came from prflx candidate. prflx must be added to the ICE
-							* cand list by STUN binding prior we start accepting DTLS from it.
-							* Ignore it!
-							**/
+						/**
+						* this can be malicious packet, but it can be also prflx candidate.
+						* Further along the path it's allowed to adjust to prflx candidate,
+						* so we can't simply ignore it here.
+						* Let's check the rate of those packets and decide.
+						**/
+					switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.stun, SWITCH_FALSE);
 
-						switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.dtls, SWITCH_FALSE);
-						switch_rtp_inject_dos_wipe_recv_msg(rtp_session, bytes);
-
-						return SWITCH_STATUS_NOOP;
+					if (rtp_session->inject_dos.stun.pps < INJECT_DOS_PPS_STUN_REJECT_THRESHOLD) {
+						goto done_inject_dos_checks;
 					}
 
-					if (rtp_session->has_ice) {
-							/**
-							* this can be malicious packet, but it can be also prflx candidate.
-							* Further along the path it's allowed to adjust to prflx candidate,
-							* so we can't simply ignore it here.
-							* Let's check the rate of those packets and decide.
-							**/
-						switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.stun, SWITCH_FALSE);
+					switch_rtp_inject_dos_wipe_recv_msg(rtp_session, bytes);
 
-						if (rtp_session->inject_dos.stun.pps < INJECT_DOS_PPS_STUN_REJECT_THRESHOLD) {
-							goto done_inject_dos_checks;
-						}
-
-						switch_rtp_inject_dos_wipe_recv_msg(rtp_session, bytes);
-
-						return SWITCH_STATUS_NOOP;
-					}
+					return SWITCH_STATUS_NOOP;
 				} else if (rtp_session->has_dtls || rtp_session->has_ice) {
 					/* we don't expect STUN/DTLS if not using ICE. Ignore it! */
 					packet = rtp_session->has_dtls ? &rtp_session->inject_dos.dtls : &rtp_session->inject_dos.stun;
