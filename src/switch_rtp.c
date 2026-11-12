@@ -8386,6 +8386,27 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_dtls_input_from(switch_rtp_t *rtp
 	return state_result < 0 ? SWITCH_STATUS_FALSE : SWITCH_STATUS_SUCCESS;
 }
 
+/* Without ICE a DTLS-SRTP peer can send from a tuple other than its SDP address (NAT,
+ * multi-homed host), and no SRTP media precedes the keys for auto-adjust to learn from.
+ * Feed its handshake, and the server's bounded final-flight recovery at READY, to the
+ * association; replies still go to dtls->remote_addr. The association can be replaced
+ * under ice_mutex, so decide from one snapshot taken under it. */
+static switch_bool_t non_ice_dtls_accepts_foreign_tuple(switch_rtp_t *rtp_session)
+{
+	switch_dtls_t *dtls;
+	switch_bool_t accept = SWITCH_FALSE;
+
+	switch_mutex_lock(rtp_session->ice_mutex);
+	dtls = rtp_session->dtls;
+	if (dtls && (dtls->state == DS_HANDSHAKE || dtls->state == DS_SETUP ||
+			(dtls->state == DS_READY && (dtls->type & DTLS_TYPE_SERVER)))) {
+		accept = SWITCH_TRUE;
+	}
+	switch_mutex_unlock(rtp_session->ice_mutex);
+
+	return accept;
+}
+
 static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t *bytes, switch_frame_flag_t *flags,
 									   payload_map_t **pmapP, switch_status_t poll_status, switch_bool_t return_jb_packet,
 									   switch_bool_t *retry_rejected);
@@ -12331,6 +12352,8 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 					}
 
 					goto inject_dos_reject;
+				} else if (rtp_session->has_dtls && non_ice_dtls_accepts_foreign_tuple(rtp_session)) {
+					goto done_inject_dos_checks;
 				} else if (rtp_session->has_dtls || rtp_session->has_ice) {
 					/* we don't expect STUN/DTLS if not using ICE. Ignore it! */
 					packet = rtp_session->has_dtls ? &rtp_session->inject_dos.dtls : &rtp_session->inject_dos.stun;
