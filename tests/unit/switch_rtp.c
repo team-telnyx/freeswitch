@@ -4,6 +4,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <test/switch_test.h>
+#include <private/switch_rtp_pvt.h>
 #include <unistd.h>
 #include "../../libs/srtp/include/srtp.h"
 
@@ -174,6 +175,15 @@ static switch_status_t media_read(switch_frame_t *frame, switch_io_flag_t io_fla
 {
 	memset(frame, 0, sizeof(*frame));
 	return switch_rtp_zerocopy_read_frame(media_rtp, frame, io_flags);
+}
+
+static void media_wait_for_clock(switch_time_t since)
+{
+	int i;
+
+	/* switch_micro_time_now() follows the core runtime's tick; wait until it has moved past
+	 * since, so an unchanged timestamp means nothing stamped it. */
+	for (i = 0; i < 200 && switch_micro_time_now() <= since + 1000; i++) switch_sleep(5000);
 }
 
 static switch_bool_t recv_rtp_pt_ts(int fd, switch_payload_t pt, uint32_t *ts, uint8_t *m, int timeout_ms)
@@ -2199,6 +2209,232 @@ FST_TEARDOWN_END()
 				fst_check(memcmp(frame.data, packet + 12, 160) == 0);
 			}
 
+			media_cleanup();
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_rejected_sources_do_not_refresh_media_liveness)
+	{
+		/* Media liveness (last_media, missed_count) follows admitted datagrams only: rejected
+		 * foreign RTP, RTCP, STUN, DTLS and unknown datagrams must neither refresh the media
+		 * timer nor clear the missed-packet count, while accepted RTP and muxed RTCP from the
+		 * remote still do. */
+		const uint8_t dtls_record[] = { 22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x7f };
+		const uint8_t stun_like[] = { 0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42 };
+		const uint8_t unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
+		uint8_t rr[32] = { 0x81, 201, 0, 7, 0x12, 0x34, 0x56, 0x78 };
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_rtp_pvt_receive_result_t result;
+		switch_time_t last_media, before;
+		uint32_t missed, missed_before;
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(media_open(0));
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_RTCP_MUX);
+		fst_requires(switch_rtp_activate_rtcp(media_rtp, -1, media_port, SWITCH_TRUE) == SWITCH_STATUS_SUCCESS);
+		switch_rtp_set_media_timeout(media_rtp, 60000);
+		switch_rtp_set_max_missed_packets(media_rtp, 100000);
+		fst_requires(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+		media_foreign_fd = make_udp_sink(&foreign_port);
+		fst_requires(media_foreign_fd >= 0);
+
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &before, &missed_before) == SWITCH_STATUS_SUCCESS);
+		fst_requires(before > 0);
+		media_wait_for_clock(before);
+		fst_requires(switch_micro_time_now() > before);
+
+		media_fork_packet(packet, 1);
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, packet, sizeof(packet)));
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, rr, sizeof(rr)));
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, dtls_record, sizeof(dtls_record)));
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, stun_like, sizeof(stun_like)));
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, unknown, sizeof(unknown)));
+		fst_requires(media_ready());
+		fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+		fst_check(result.rejected == 5);
+		fst_check(result.bytes == 0);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(last_media == before);
+
+		/* Accepted RTP from the remote refreshes the timer. */
+		fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+		fst_requires(media_ready());
+		fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+		fst_check(result.rejected == 0 && result.has_rtp);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(last_media > before);
+
+		/* Accepted muxed RTCP from the remote is still activity. */
+		before = last_media;
+		media_wait_for_clock(before);
+		fst_requires(send_udp_packet(media_fd, media_port, rr, sizeof(rr)));
+		fst_requires(media_ready());
+		fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+		fst_check(result.rejected == 0 && result.has_rtcp);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(last_media > before);
+
+		/* RTP from the remote that a payload check then discards is still activity. */
+		before = last_media;
+		media_wait_for_clock(before);
+		media_fork_packet(packet, 2);
+		packet[1] = 20;
+		fst_requires(send_udp_packet(media_fd, media_port, packet, 12));
+		fst_requires(media_ready());
+		switch_rtp_pvt_receive_once(media_rtp, 200, &result);
+		fst_check(result.bytes == 0);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(last_media > before);
+		media_cleanup();
+
+		/* Missed packets (no media timeout set): a timed read that only rejects counts as a
+		 * miss, and only accepted RTP clears the count. */
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(media_open(1));
+		switch_rtp_set_max_missed_packets(media_rtp, 100000);
+		media_foreign_fd = make_udp_sink(&foreign_port);
+		fst_requires(media_foreign_fd >= 0);
+		media_read(&frame, SWITCH_IO_FLAG_NONE);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed_before) == SWITCH_STATUS_SUCCESS);
+		media_fork_packet(packet, 1);
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, packet, sizeof(packet)));
+		fst_requires(media_ready());
+		media_read(&frame, SWITCH_IO_FLAG_NONE);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(missed > missed_before);
+		fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+		fst_requires(media_ready());
+		media_read(&frame, SWITCH_IO_FLAG_NONE);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(missed == 0);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_audio_dropped_during_dtmf_still_refreshes_media_liveness)
+	{
+		/* With the RFC 2833 workaround on, audio from the remote that arrives during an active
+		 * DTMF event is dropped after source admission. It is still media activity. */
+		uint8_t dtmf[16] = { 0x80, 101, 0, 1, 0, 0, 0x3e, 0x80, 0x11, 0x22, 0x33, 0x44, 1, 0x0a, 0, 0xa0 };
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_time_t last_media, before;
+		uint32_t missed;
+		switch_call_cause_t cause;
+
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(media_open(1));
+		switch_rtp_set_telephony_recv_event(media_rtp, 101);
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_IGNORE_RTP_DURING_DTMF);
+		switch_rtp_set_media_timeout(media_rtp, 60000);
+		switch_rtp_set_max_missed_packets(media_rtp, 100000);
+
+		/* DTMF start (event 1, no end bit) at ts 16000 */
+		fst_requires(send_udp_packet(media_fd, media_port, dtmf, sizeof(dtmf)));
+		fst_requires(media_ready());
+		media_read(&frame, SWITCH_IO_FLAG_NONE);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &before, &missed) == SWITCH_STATUS_SUCCESS);
+		media_wait_for_clock(before);
+		fst_requires(switch_micro_time_now() > before);
+
+		/* audio 40 ms into the event: dropped by the workaround */
+		media_fork_packet(packet, 2);
+		fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+		fst_requires(media_ready());
+		media_read(&frame, SWITCH_IO_FLAG_NONE);
+		fst_check(!(frame.seq == 2 && frame.datalen == 160));
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(last_media > before);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_flushed_foreign_datagrams_do_not_refresh_media_liveness)
+	{
+		/* A flush drains the socket without source admission. Foreign datagrams it drains must
+		 * not refresh the media timer: send more than one read's reject budget, so the read
+		 * rejects 20 and the flush drains the rest. */
+		const uint8_t unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_time_t last_media, before;
+		uint32_t missed;
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+		int i;
+
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(media_open(1));
+		switch_rtp_set_media_timeout(media_rtp, 60000);
+		switch_rtp_set_max_missed_packets(media_rtp, 100000);
+		media_foreign_fd = make_udp_sink(&foreign_port);
+		fst_requires(media_foreign_fd >= 0);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &before, &missed) == SWITCH_STATUS_SUCCESS);
+		media_wait_for_clock(before);
+		fst_requires(switch_micro_time_now() > before);
+
+		media_fork_packet(packet, 1);
+		for (i = 0; i < 30; i++) {
+			fst_requires(send_udp_packet(media_foreign_fd, media_port, i & 1 ? unknown : packet,
+				i & 1 ? sizeof(unknown) : sizeof(packet)));
+		}
+		fst_requires(media_ready());
+		switch_rtp_flush(media_rtp);
+		media_read(&frame, SWITCH_IO_FLAG_NONE);
+		fst_check(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_FLUSH));
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(last_media == before);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_media_timeout_fires_during_sustained_rejection)
+	{
+		/* A call whose only inbound traffic is rejected foreign RTP must still reach its media
+		 * timeout. Control: the same reads with RTP from the remote do not time out. */
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+		switch_time_t start;
+		int legit, reads;
+
+		for (legit = 0; legit < 2; legit++) {
+			switch_channel_t *channel;
+			switch_bool_t timed_out = SWITCH_FALSE;
+
+			fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+				NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+			channel = switch_core_session_get_channel(media_session);
+			fst_requires(media_open(1));
+			switch_rtp_set_media_timeout(media_rtp, 200);
+			switch_rtp_set_max_missed_packets(media_rtp, 100000);
+			media_foreign_fd = make_udp_sink(&foreign_port);
+			fst_requires(media_foreign_fd >= 0);
+
+			start = switch_micro_time_now();
+			for (reads = 0; reads < 50 && !timed_out; reads++) {
+				media_fork_packet(packet, (uint16_t)(reads + 1));
+				fst_requires(send_udp_packet(legit ? media_fd : media_foreign_fd, media_port, packet, sizeof(packet)));
+				fst_requires(media_ready());
+				media_read(&frame, SWITCH_IO_FLAG_NONE);
+				timed_out = switch_channel_get_cause(channel) == SWITCH_CAUSE_MEDIA_TIMEOUT;
+			}
+			if (legit) {
+				fst_check(!timed_out);
+				fst_check(reads == 50);
+			} else {
+				fst_check(timed_out);
+				fst_check(switch_micro_time_now() - start >= 200000);
+			}
 			media_cleanup();
 		}
 	}

@@ -3136,10 +3136,24 @@ FST_TEARDOWN_END()
 			fst_requires_module("mod_loopback");
 			for (autoadj = 0; autoadj < 2; autoadj++) {
 				for (role = 0; role < 2; role++) {
+					switch_time_t liveness_before = 0, liveness_after = 0;
+					uint32_t missed = 0;
+					int w;
+
 					fst_requires(non_ice_dtls_open(role, "0.0.0.0", NON_ICE_DTLS_ADVERTISED, NON_ICE_DTLS_PEER_PORT,
 						autoadj) == SWITCH_STATUS_SUCCESS);
+					/* Handshake records admitted from the foreign tuple are media activity: before READY
+					 * nothing else reaches FS, so last_media can only move through that admission. */
+					switch_rtp_set_media_timeout(restart_fixture.rtp[0], 600000);
+					fst_requires(switch_rtp_pvt_get_media_liveness(restart_fixture.rtp[0], &liveness_before, &missed) ==
+						SWITCH_STATUS_SUCCESS);
+					for (w = 0; w < 200 && switch_micro_time_now() <= liveness_before + 1000; w++) switch_sleep(5000);
+					fst_requires(switch_micro_time_now() > liveness_before);
 					fst_requires(non_ice_dtls_inject(non_ice_dtls_junk, sizeof(non_ice_dtls_junk)) == SWITCH_STATUS_SUCCESS);
 					non_ice_dtls_drive(role, 5000000, SWITCH_FALSE, SWITCH_TRUE, NULL);
+					fst_requires(switch_rtp_pvt_get_media_liveness(restart_fixture.rtp[0], &liveness_after, &missed) ==
+						SWITCH_STATUS_SUCCESS);
+					fst_check(liveness_after > liveness_before);
 					fprintf(stderr, "non-ICE foreign-tuple DTLS, FS %s, autoadj %d: fs=%d peer=%d\n",
 						role ? "client" : "server", autoadj, switch_rtp_dtls_state(restart_fixture.rtp[0], DTLS_TYPE_RTP),
 						switch_rtp_dtls_state(restart_fixture.rtp[1], DTLS_TYPE_RTP));

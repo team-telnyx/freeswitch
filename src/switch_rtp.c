@@ -8386,6 +8386,15 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_dtls_input_from(switch_rtp_t *rtp
 	return state_result < 0 ? SWITCH_STATUS_FALSE : SWITCH_STATUS_SUCCESS;
 }
 
+/* Media liveness: a datagram counts as activity once its source is admitted, whatever the
+ * payload checks after admission then do with it. */
+static inline void rtp_note_admitted_activity(switch_rtp_t *rtp_session)
+{
+	if (rtp_session->media_timeout || rtp_session->ice.ice_user) {
+		rtp_session->last_media = switch_micro_time_now();
+	}
+}
+
 /* Without ICE a DTLS-SRTP peer can send from a tuple other than its SDP address (NAT,
  * multi-homed host), and no SRTP media precedes the keys for auto-adjust to learn from.
  * Feed its handshake, and the server's bounded final-flight recovery at READY, to the
@@ -8410,6 +8419,19 @@ static switch_bool_t non_ice_dtls_accepts_foreign_tuple(switch_rtp_t *rtp_sessio
 static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t *bytes, switch_frame_flag_t *flags,
 									   payload_map_t **pmapP, switch_status_t poll_status, switch_bool_t return_jb_packet,
 									   switch_bool_t *retry_rejected);
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_media_liveness(switch_rtp_t *rtp_session,
+	switch_time_t *last_media, uint32_t *missed_count)
+{
+	if (!rtp_session || !last_media || !missed_count) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	*last_media = rtp_session->last_media;
+	*missed_count = rtp_session->missed_count;
+
+	return SWITCH_STATUS_SUCCESS;
+}
 
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_receive_once(switch_rtp_t *rtp_session, uint32_t timeout_ms,
 	switch_rtp_pvt_receive_result_t *result)
@@ -11718,7 +11740,8 @@ static switch_size_t do_flush(switch_rtp_t *rtp_session, int force, switch_size_
 				if (bytes) {
 					int do_cng = 0;
 
-					if (rtp_session->media_timeout) {
+					/* Flushed datagrams skip source admission; only the current remote counts as activity. */
+					if (rtp_session->media_timeout && switch_cmp_addr(rtp_session->from_addr, rtp_session->remote_addr, SWITCH_FALSE)) {
 						rtp_session->last_media = switch_micro_time_now();
 					}
 
@@ -12227,10 +12250,6 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 		/* version 2 probably rtp */
 		rtp_session->has_rtp = (rtp_session->recv_msg.header.version == 2);
 
-		if (rtp_session->media_timeout || rtp_session->ice.ice_user) {
-			rtp_session->last_media = switch_micro_time_now();
-		}
-
 		if ((*b >= 20) && (*b <= 64)) {
 			switch_mutex_lock(rtp_session->ice_mutex);
 			if (rtp_session->dtls) {
@@ -12304,6 +12323,7 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 					/* do_dtls() decides which tuples may feed the DTLS association: the current and
 					 * nominated ones, and the previous tuple for a bounded time after an ICE restart,
 					 * which is no longer on the candidate list. */
+					rtp_note_admitted_activity(rtp_session);
 					goto done_inject_dos_checks;
 				}
 
@@ -12336,6 +12356,7 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 					switch_mutex_unlock(rtp_session->ice_mutex);
 
 					if (found) {
+						rtp_note_admitted_activity(rtp_session);
 						goto done_inject_dos_checks;
 					}
 
@@ -12348,11 +12369,13 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 					switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.stun, SWITCH_FALSE);
 
 					if (rtp_session->inject_dos.stun.pps < INJECT_DOS_PPS_STUN_REJECT_THRESHOLD) {
+						rtp_note_admitted_activity(rtp_session);
 						goto done_inject_dos_checks;
 					}
 
 					goto inject_dos_reject;
 				} else if (rtp_session->has_dtls && non_ice_dtls_accepts_foreign_tuple(rtp_session)) {
+					rtp_note_admitted_activity(rtp_session);
 					goto done_inject_dos_checks;
 				} else if (rtp_session->has_dtls || rtp_session->has_ice) {
 					/* we don't expect STUN/DTLS if not using ICE. Ignore it! */
@@ -12385,6 +12408,8 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 				}
 			}
 		}
+
+		rtp_note_admitted_activity(rtp_session);
 
 		if (rtp_session->has_rtp || rtp_session->flags[SWITCH_RTP_FLAG_UDPTL]) {
 			rtp_session->missed_count = 0;
