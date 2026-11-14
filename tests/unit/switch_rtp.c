@@ -42,10 +42,15 @@ static switch_pollfd_t *media_poll = NULL;
 static payload_map_t media_map, *media_maps = &media_map;
 static switch_port_t media_port;
 static int media_fd = -1, media_fork_fd = -1, media_foreign_fd = -1;
+static srtp_t media_srtp_tx = NULL; /* test-side SRTP sender; freed by media_cleanup */
 
 static void media_cleanup(void)
 {
 	if (media_session) switch_core_session_set_fork_read_frame(media_session, NULL);
+	if (media_srtp_tx) {
+		srtp_dealloc(media_srtp_tx);
+		media_srtp_tx = NULL;
+	}
 	if (media_rtp) {
 		switch_rtp_fork_deactivate(media_rtp, FORK_DIRECTION_RX);
 		switch_rtp_destroy(&media_rtp);
@@ -184,6 +189,90 @@ static void media_wait_for_clock(switch_time_t since)
 	/* switch_micro_time_now() follows the core runtime's tick; wait until it has moved past
 	 * since, so an unchanged timestamp means nothing stamped it. */
 	for (i = 0; i < 200 && switch_micro_time_now() <= since + 1000; i++) switch_sleep(5000);
+}
+
+static const unsigned char srtp_test_mki_id = 0x01;
+
+typedef struct {
+	switch_secure_settings_t ssec;
+	switch_crypto_key_material_t key_material;
+	srtp_master_key_t master_key;
+	srtp_master_key_t *master_keys[1];
+	switch_bool_t mki;
+} srtp_test_peer_t;
+
+/* Give media_rtp an inbound SRTP key (optionally as an MKI key) and build the peer's sending
+ * context (media_srtp_tx, freed by media_cleanup) from the same key. */
+static switch_bool_t srtp_test_peer_init(srtp_test_peer_t *peer, switch_bool_t mki)
+{
+	srtp_policy_t policy;
+	int i;
+
+	memset(peer, 0, sizeof(*peer));
+	peer->mki = mki;
+	peer->ssec.crypto_type = AES_CM_128_HMAC_SHA1_80;
+	for (i = 0; i < 30; i++) {
+		peer->ssec.remote_raw_key[i] = (unsigned char)(i * 11 + 3);
+	}
+	if (mki) {
+		memcpy(peer->key_material.raw_key, peer->ssec.remote_raw_key, 30);
+		peer->key_material.mki_id = srtp_test_mki_id;
+		peer->key_material.mki_size = 1;
+		peer->ssec.remote_key_material_next = &peer->key_material;
+		peer->ssec.remote_key_material_n = 1;
+	}
+	if (switch_rtp_add_crypto_key(media_rtp, SWITCH_RTP_CRYPTO_RECV, 1, &peer->ssec) != SWITCH_STATUS_SUCCESS) return SWITCH_FALSE;
+	if (!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_SECURE_RECV)) return SWITCH_FALSE;
+	if (!!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_SECURE_RECV_MKI) != !!mki) return SWITCH_FALSE;
+
+	memset(&policy, 0, sizeof(policy));
+	srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&policy.rtp);
+	srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&policy.rtcp);
+	policy.ssrc.type = ssrc_any_outbound;
+	policy.window_size = 1024;
+	if (mki) {
+		peer->master_key.key = peer->ssec.remote_raw_key;
+		peer->master_key.mki_id = (unsigned char *)&srtp_test_mki_id;
+		peer->master_key.mki_size = 1;
+		peer->master_keys[0] = &peer->master_key;
+		policy.keys = peer->master_keys;
+		policy.num_master_keys = 1;
+	} else {
+		policy.key = peer->ssec.remote_raw_key;
+	}
+	if (media_srtp_tx) return SWITCH_FALSE;
+	return srtp_create(&media_srtp_tx, &policy) == srtp_err_status_ok ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+/* One 160-byte PCMU packet with sequence number seq, protected by the peer; returns its length,
+ * or 0. corrupt flips a bit of the authentication tag. */
+static int srtp_test_rtp(srtp_test_peer_t *peer, uint16_t seq, switch_bool_t corrupt, uint8_t *buf)
+{
+	int len = 172;
+
+	media_fork_packet(buf, seq);
+	if ((peer->mki ? srtp_protect_mki(media_srtp_tx, buf, &len, 1, 0) : srtp_protect(media_srtp_tx, buf, &len)) != srtp_err_status_ok) return 0;
+	if (corrupt) buf[len - 1] ^= 0x01;
+	return len;
+}
+
+/* A 32-byte receiver report, protected as SRTCP by the peer; returns its length, or 0. */
+static int srtp_test_rtcp(srtp_test_peer_t *peer, uint8_t *buf)
+{
+	const uint8_t rr[32] = { 0x81, 201, 0, 7, 0x12, 0x34, 0x56, 0x78 };
+	int len = sizeof(rr);
+
+	memcpy(buf, rr, sizeof(rr));
+	if ((peer->mki ? srtp_protect_rtcp_mki(media_srtp_tx, buf, &len, 1, 0) : srtp_protect_rtcp(media_srtp_tx, buf, &len)) != srtp_err_status_ok) return 0;
+	return len;
+}
+
+static uint32_t media_srtp_errors(void)
+{
+	uint32_t errors = UINT32_MAX;
+
+	switch_rtp_pvt_get_srtp_recv_errors(media_rtp, &errors);
+	return errors;
 }
 
 static switch_bool_t recv_rtp_pt_ts(int fd, switch_payload_t pt, uint32_t *ts, uint8_t *m, int timeout_ms)
@@ -2435,6 +2524,163 @@ FST_TEARDOWN_END()
 				fst_check(timed_out);
 				fst_check(switch_micro_time_now() - start >= 200000);
 			}
+			media_cleanup();
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_foreign_srtp_never_reaches_unprotect)
+	{
+		/* SRTP from a rejected foreign source must never reach unprotect: it must not count as an
+		 * SRTP error (nor end the call under hangup-on-error), must not take a replay-window slot
+		 * of a packet the remote later sends, and must not reset the error count of the remote's
+		 * own failures. Corrupt SRTP from the remote still counts and still ends the call. Run
+		 * with plain keys and with MKI. */
+		switch_rtp_pvt_receive_result_t result;
+		srtp_test_peer_t peer;
+		switch_channel_t *channel;
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+		uint8_t buf[256];
+		int mki, i, batch, len;
+		uint32_t rejected;
+
+		for (mki = 0; mki < 2; mki++) {
+			fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+				NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+			channel = switch_core_session_get_channel(media_session);
+			/* Timed, as calls run: on a timerless (blocking) session a failed unprotect from the
+			 * remote waits in recvfrom for the next datagram. */
+			fst_requires(media_open(1));
+			switch_rtp_set_max_missed_packets(media_rtp, 100000);
+			switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_SRTP_HANGUP_ON_ERROR);
+			fst_requires(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+			fst_requires(srtp_test_peer_init(&peer, mki));
+			media_foreign_fd = make_udp_sink(&foreign_port);
+			fst_requires(media_foreign_fd >= 0);
+
+			/* Valid SRTP from the remote decrypts: the oracle sees the plaintext length. */
+			fst_requires((len = srtp_test_rtp(&peer, 1, SWITCH_FALSE, buf)) > 172);
+			fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.rejected == 0 && result.has_rtp && result.bytes == 172);
+			fst_check(media_srtp_errors() == 0);
+
+			/* More foreign corrupt SRTP than the hangup limit: no error counted, call up. */
+			rejected = 0;
+			for (batch = 0; batch < 11; batch++) {
+				for (i = 0; i < 10; i++) {
+					fst_requires((len = srtp_test_rtp(&peer, (uint16_t)(100 + batch * 10 + i), SWITCH_TRUE, buf)) > 0);
+					fst_requires(send_udp_packet(media_foreign_fd, media_port, buf, len));
+				}
+				fst_requires(media_ready());
+				fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+				rejected += result.rejected;
+			}
+			fst_check(rejected == 110);
+			fst_check(media_srtp_errors() == 0);
+			fst_check(switch_channel_up(channel));
+
+			/* A foreign copy of a valid packet is rejected before unprotect, so the remote's own
+			 * copy still decrypts afterwards. */
+			fst_requires((len = srtp_test_rtp(&peer, 2, SWITCH_FALSE, buf)) > 172);
+			fst_requires(send_udp_packet(media_foreign_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.rejected == 1 && result.bytes == 0);
+			fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.rejected == 0 && result.bytes == 172);
+			fst_check(media_srtp_errors() == 0);
+
+			/* Control: replay protection is live, so a second copy from the remote fails and counts. */
+			fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.bytes == 0);
+			fst_check(media_srtp_errors() == 1);
+			fst_requires((len = srtp_test_rtp(&peer, 3, SWITCH_FALSE, buf)) > 172);
+			fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.bytes == 172);
+			fst_check(media_srtp_errors() == 0);
+
+			/* 99 corrupt packets from the remote count; a valid foreign packet does not reset the
+			 * count, and the remote's 100th failure ends the call. */
+			for (batch = 0; batch < 11; batch++) {
+				for (i = 0; i < 9; i++) {
+					fst_requires((len = srtp_test_rtp(&peer, (uint16_t)(300 + batch * 9 + i), SWITCH_TRUE, buf)) > 0);
+					fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+				}
+				fst_requires(media_ready());
+				fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			}
+			fst_check(media_srtp_errors() == 99);
+			fst_check(switch_channel_up(channel));
+			fst_requires((len = srtp_test_rtp(&peer, 500, SWITCH_FALSE, buf)) > 172);
+			fst_requires(send_udp_packet(media_foreign_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.rejected == 1);
+			fst_check(media_srtp_errors() == 99);
+			fst_requires((len = srtp_test_rtp(&peer, 501, SWITCH_TRUE, buf)) > 0);
+			fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			switch_rtp_pvt_receive_once(media_rtp, 200, &result);
+			fst_check(media_srtp_errors() == 100);
+			fst_check(switch_channel_get_cause(channel) == SWITCH_CAUSE_SRTP_READ_ERROR);
+
+			media_cleanup();
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_foreign_srtcp_never_reaches_unprotect)
+	{
+		/* Muxed SRTCP from a rejected foreign source must never reach unprotect: a foreign copy
+		 * of a valid packet must not take the replay-window slot of the remote's own copy. Run
+		 * with plain keys and with MKI. */
+		switch_rtp_pvt_receive_result_t result;
+		srtp_test_peer_t peer;
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+		uint8_t buf[256];
+		int mki, len;
+
+		for (mki = 0; mki < 2; mki++) {
+			fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+				NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+			fst_requires(media_open(0));
+			switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_RTCP_MUX);
+			fst_requires(switch_rtp_activate_rtcp(media_rtp, -1, media_port, SWITCH_TRUE) == SWITCH_STATUS_SUCCESS);
+			switch_rtp_set_max_missed_packets(media_rtp, 100000);
+			fst_requires(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+			fst_requires(srtp_test_peer_init(&peer, mki));
+			media_foreign_fd = make_udp_sink(&foreign_port);
+			fst_requires(media_foreign_fd >= 0);
+
+			fst_requires((len = srtp_test_rtcp(&peer, buf)) > 32);
+			fst_requires(send_udp_packet(media_foreign_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.rejected == 1 && result.bytes == 0);
+
+			fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.rejected == 0 && result.has_rtcp && result.bytes == 32);
+
+			/* Control: a second copy from the remote fails the replay check, so unprotect leaves
+			 * the packet at its protected length. */
+			fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.has_rtcp && result.bytes == (switch_size_t)len);
+			fst_check(media_srtp_errors() == 0);
+
 			media_cleanup();
 		}
 	}

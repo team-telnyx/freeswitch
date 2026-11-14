@@ -8433,6 +8433,17 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_media_liveness(switch_rtp_t *
 	return SWITCH_STATUS_SUCCESS;
 }
 
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_srtp_recv_errors(switch_rtp_t *rtp_session, uint32_t *errors)
+{
+	if (!rtp_session || !errors) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	*errors = rtp_session->srtp_errs[rtp_session->srtp_idx_rtp];
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_receive_once(switch_rtp_t *rtp_session, uint32_t timeout_ms,
 	switch_rtp_pvt_receive_result_t *result)
 {
