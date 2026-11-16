@@ -395,7 +395,8 @@ static switch_bool_t bugs_replace(switch_core_session_t *session, uint32_t flag)
 
 /* Compares copies of the implementations: the live codecs may be destroyed by a re-INVITE meanwhile. A bug replacing
  * this direction's audio makes the core re-encode it, and the encoder sends no silence descriptors: fill is needed then.
- * A bug that only reads the audio (a recording) leaves the frames forwarded unchanged.
+ * A bug that only reads the audio (a recording) leaves the frames forwarded unchanged; so does session_b's write
+ * unless it transcodes them without their silence descriptors (switch_core_session_write_drops_native_dtx).
  * native_dtx_last_frame is written by session_a's reader, the thread that calls this. */
 SWITCH_DECLARE(switch_bool_t) switch_core_session_native_dtx_hold(switch_core_session_t *session_a, switch_core_session_t *session_b)
 {
@@ -411,7 +412,8 @@ SWITCH_DECLARE(switch_bool_t) switch_core_session_native_dtx_hold(switch_core_se
 		return SWITCH_FALSE;
 	}
 
-	return (bugs_replace(session_a, SMBF_READ_REPLACE) || bugs_replace(session_b, SMBF_WRITE_REPLACE)) ? SWITCH_FALSE : SWITCH_TRUE;
+	return (bugs_replace(session_a, SMBF_READ_REPLACE) || bugs_replace(session_b, SMBF_WRITE_REPLACE) ||
+			switch_core_session_write_drops_native_dtx(session_b)) ? SWITCH_FALSE : SWITCH_TRUE;
 }
 
 /* The decoder is asked for the empty slot (SFF_CNG, no payload): the codec contract of SWITCH_CODEC_FLAG_NATIVE_DTX.

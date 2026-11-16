@@ -146,6 +146,8 @@ struct switch_core_session {
 	int bug_tap_only;
 	/* last audio frame read that was not CNG, for the native DTX hold-off */
 	switch_time_t native_dtx_last_frame;
+	/* the last frame transcoded between two codecs with SWITCH_CODEC_FLAG_CHECK_PASSTHROUGH lost its silence descriptors */
+	int write_drops_native_dtx;
 	switch_app_log_t *app_log;
 	uint32_t stack_count;
 
