@@ -275,6 +275,57 @@ static uint32_t media_srtp_errors(void)
 	return errors;
 }
 
+static switch_rtp_pvt_inject_dos_state_t dos_state(switch_rtp_pvt_inject_dos_category_t category)
+{
+	switch_rtp_pvt_inject_dos_state_t state;
+
+	memset(&state, 0, sizeof(state));
+	switch_rtp_pvt_get_inject_dos_state(media_rtp, category, &state);
+	return state;
+}
+
+/* Send count copies of a datagram from the foreign socket and read them all; returns the
+ * number the receive path rejected, or -1. */
+static int dos_send_foreign(const uint8_t *datagram, size_t len, int count)
+{
+	switch_rtp_pvt_receive_result_t result;
+	int sent = 0, rejected = 0;
+
+	while (sent < count) {
+		int batch = count - sent > 50 ? 50 : count - sent, i;
+
+		for (i = 0; i < batch; i++) {
+			if (!send_udp_packet(media_foreign_fd, media_port, datagram, len)) return -1;
+		}
+		sent += batch;
+		if (!media_ready() || switch_rtp_pvt_receive_once(media_rtp, 200, &result) != SWITCH_STATUS_SUCCESS) return -1;
+		rejected += (int)result.rejected;
+	}
+
+	return rejected;
+}
+
+static switch_bool_t dos_open(switch_bool_t mux)
+{
+	switch_port_t foreign_port;
+
+	if (!media_open(0)) return SWITCH_FALSE;
+	switch_rtp_set_max_missed_packets(media_rtp, 100000);
+	if (mux) {
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_RTCP_MUX);
+		if (switch_rtp_activate_rtcp(media_rtp, -1, media_port, SWITCH_TRUE) != SWITCH_STATUS_SUCCESS) return SWITCH_FALSE;
+	}
+	if (switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ)) return SWITCH_FALSE;
+	media_foreign_fd = make_udp_sink(&foreign_port);
+	return media_foreign_fd >= 0;
+}
+
+static const uint8_t dos_unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
+static const uint8_t dos_rtcp[] = { 0x81, 201, 0, 7, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+static const uint8_t dos_dtls[] = { 0x16, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+static const uint8_t dos_stun[] = { 0x00, 0x01, 0, 0, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+
 static switch_bool_t recv_rtp_pt_ts(int fd, switch_payload_t pt, uint32_t *ts, uint8_t *m, int timeout_ms)
 {
 	fd_set read_fds;
@@ -2683,6 +2734,264 @@ FST_TEARDOWN_END()
 
 			media_cleanup();
 		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_inject_dos_accepted_media_skips_maintenance)
+	{
+		/* Ordinary media with no rejected traffic does no rate maintenance (no clock read, no
+		 * window work); a rejected datagram opens it for the reads that follow. */
+		switch_rtp_pvt_receive_result_t result;
+		switch_rtp_pvt_inject_dos_state_t state;
+		uint8_t packet[172];
+		uint32_t runs;
+		uint16_t seq;
+
+		fst_requires(dos_open(SWITCH_FALSE));
+		runs = dos_state(SWITCH_RTP_PVT_INJECT_DOS_RTP).maintenance_runs;
+		for (seq = 1; seq <= 50; seq++) {
+			media_fork_packet(packet, seq);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.bytes == sizeof(packet) && result.rejected == 0);
+		}
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_RTP);
+		fst_check(state.maintenance_runs == runs);
+		fst_check(!state.maintain && state.count == 0 && state.window_start == 0);
+
+		/* Control: one foreign packet runs maintenance in its own read and in the next one. */
+		media_fork_packet(packet, 51);
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, packet, sizeof(packet)));
+		fst_requires(media_ready());
+		fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+		fst_check(result.rejected == 1);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_RTP);
+		fst_check(state.maintenance_runs == runs + 1);
+		fst_check(state.maintain && state.count == 1 && state.window_start != 0);
+		fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+		fst_requires(media_ready());
+		fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+		fst_check(result.bytes == sizeof(packet) && result.rejected == 0);
+		fst_check(dos_state(SWITCH_RTP_PVT_INJECT_DOS_RTP).maintenance_runs == runs + 2);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_inject_dos_reject_only_traffic_windows_and_alerts)
+	{
+		/* With nothing but rejected traffic, the receive path still opens the one-second window
+		 * and raises the alert; the window closes on the second boundary, not before; a quiet
+		 * window clears the rate and then maintenance stops. The receive path's maintenance
+		 * clock is pinned, so scheduling delay cannot cross a boundary. */
+		switch_rtp_pvt_inject_dos_state_t state;
+		switch_time_t opened, alerted;
+		uint32_t runs;
+
+		fst_requires(dos_open(SWITCH_FALSE));
+		opened = switch_micro_time_now();
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, opened) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_send_foreign(dos_unknown, sizeof(dos_unknown), 260) == 260);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == 260 && state.pps == 260 && state.first_window);
+		fst_check(state.window_start == opened);
+		fst_check(state.last_alert == opened);
+		alerted = opened;
+		fst_check(dos_state(SWITCH_RTP_PVT_INJECT_DOS_RTP).count == 0);
+
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, opened + 999999) == SWITCH_STATUS_SUCCESS);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == 260 && state.first_window && state.window_start == opened);
+		fst_check(state.last_alert == alerted);
+
+		/* Second boundary: the window closes, and the alert repeats one second after the last. */
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, alerted + 1000000) == SWITCH_STATUS_SUCCESS);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == 0 && state.pps == 260 && !state.first_window);
+		fst_check(state.window_start == alerted + 1000000);
+		fst_check(state.last_alert == alerted + 1000000);
+
+		/* Within the rate limit: no second alert for the same second. */
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, alerted + 1999999) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN).last_alert == alerted + 1000000);
+
+		/* A quiet window clears the rate; the next pass finds every category idle. */
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, alerted + 2000000) == SWITCH_STATUS_SUCCESS);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == 0 && state.pps == 0 && state.maintain);
+		fst_check(state.last_alert == alerted + 1000000);
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, alerted + 2000001) == SWITCH_STATUS_SUCCESS);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(!state.maintain && state.window_start == 0);
+		runs = state.maintenance_runs;
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, alerted + 3000000) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN).maintenance_runs == runs);
+
+		/* The next rejected datagram starts a new first window. */
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, opened + 5000000) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_send_foreign(dos_unknown, sizeof(dos_unknown), 1) == 1);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == 1 && state.pps == 1 && state.first_window && state.maintain);
+		fst_check(state.window_start == opened + 5000000);
+		fst_check(state.last_alert == alerted + 1000000);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_inject_dos_category_alert_thresholds)
+	{
+		/* Each category raises its alert only above its own threshold. */
+		static const struct {
+			switch_rtp_pvt_inject_dos_category_t category;
+			const uint8_t *datagram;
+			size_t len;
+			uint32_t threshold;
+		} cases[] = {
+			{ SWITCH_RTP_PVT_INJECT_DOS_RTP, NULL, 172, 40000 },
+			{ SWITCH_RTP_PVT_INJECT_DOS_RTCP, dos_rtcp, sizeof(dos_rtcp), 250 },
+			{ SWITCH_RTP_PVT_INJECT_DOS_DTLS, dos_dtls, sizeof(dos_dtls), 250 },
+			{ SWITCH_RTP_PVT_INJECT_DOS_STUN, dos_stun, sizeof(dos_stun), 250 },
+			{ SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN, dos_unknown, sizeof(dos_unknown), 250 }
+		};
+		switch_rtp_pvt_inject_dos_state_t state;
+		uint8_t packet[172];
+		size_t i;
+
+		fst_requires(dos_open(SWITCH_TRUE));
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, switch_micro_time_now()) == SWITCH_STATUS_SUCCESS);
+		media_fork_packet(packet, 7);
+		for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+			const uint8_t *datagram = cases[i].datagram ? cases[i].datagram : packet;
+			switch_time_t opened;
+
+			fst_check(dos_send_foreign(datagram, cases[i].len, 1) == 1);
+			state = dos_state(cases[i].category);
+			fst_check(state.count == 1 && state.first_window && state.last_alert == 0);
+			opened = state.window_start;
+			fst_requires(opened != 0);
+
+			fst_requires(switch_rtp_pvt_set_inject_dos_count(media_rtp, cases[i].category, cases[i].threshold) == SWITCH_STATUS_SUCCESS);
+			fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, opened + 1) == SWITCH_STATUS_SUCCESS);
+			state = dos_state(cases[i].category);
+			fst_check(state.pps == cases[i].threshold && state.last_alert == 0);
+
+			fst_requires(switch_rtp_pvt_set_inject_dos_count(media_rtp, cases[i].category, cases[i].threshold + 1) == SWITCH_STATUS_SUCCESS);
+			fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, opened + 2) == SWITCH_STATUS_SUCCESS);
+			state = dos_state(cases[i].category);
+			fst_check(state.pps == cases[i].threshold + 1 && state.last_alert == opened + 2);
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_inject_dos_maintained_when_receive_retries_run_out)
+	{
+		/* A read that counts a rejected datagram and then runs out of retries (here on audio
+		 * dropped during an active DTMF event) still services the counters before it returns. */
+		uint8_t dtmf[16] = { 0x80, 101, 0, 1, 0, 0, 0x3e, 0x80, 0x11, 0x22, 0x33, 0x44, 1, 0x0a, 0, 0xa0 };
+		switch_rtp_pvt_receive_result_t result;
+		switch_rtp_pvt_inject_dos_state_t state;
+		switch_call_cause_t cause;
+		switch_port_t foreign_port;
+		switch_time_t pinned;
+		switch_frame_t frame;
+		uint8_t packet[172];
+		uint32_t runs;
+		uint16_t seq;
+
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(media_open(1));
+		switch_rtp_set_telephony_recv_event(media_rtp, 101);
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_IGNORE_RTP_DURING_DTMF);
+		switch_rtp_set_max_missed_packets(media_rtp, 100000);
+		media_foreign_fd = make_udp_sink(&foreign_port);
+		fst_requires(media_foreign_fd >= 0);
+		pinned = switch_micro_time_now();
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, pinned) == SWITCH_STATUS_SUCCESS);
+
+		/* DTMF start (event 1, no end bit) at ts 16000 */
+		fst_requires(send_udp_packet(media_fd, media_port, dtmf, sizeof(dtmf)));
+		fst_requires(media_ready());
+		media_read(&frame, SWITCH_IO_FLAG_NONE);
+		runs = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN).maintenance_runs;
+
+		/* One reject, then 20 audio packets dropped during the event: the read retries 20
+		 * times and gives up. */
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, dos_unknown, sizeof(dos_unknown)));
+		for (seq = 2; seq < 22; seq++) {
+			media_fork_packet(packet, seq);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+		}
+		fst_requires(media_ready());
+		fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+		fst_check(result.status == SWITCH_STATUS_BREAK);
+		fst_check(result.rejected == 1);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == 1 && state.first_window);
+		fst_check(state.window_start == pinned);
+		fst_check(state.maintenance_runs == runs + 1);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_inject_dos_counter_saturates)
+	{
+		switch_rtp_pvt_inject_dos_state_t state;
+
+		fst_requires(dos_open(SWITCH_FALSE));
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, switch_micro_time_now()) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_send_foreign(dos_unknown, sizeof(dos_unknown), 1) == 1);
+		fst_requires(switch_rtp_pvt_set_inject_dos_count(media_rtp, SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN, UINT32_MAX - 1) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_send_foreign(dos_unknown, sizeof(dos_unknown), 3) == 3);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == UINT32_MAX && state.pps == UINT32_MAX && state.first_window);
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, state.window_start + 1000000) == SWITCH_STATUS_SUCCESS);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == 0 && state.pps == UINT32_MAX && !state.first_window);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_inject_dos_unknown_stun_rate_follows_its_window)
+	{
+		/* With ICE, STUN from a tuple not on the candidate list is admitted while its rate is
+		 * under 500 per second. Within the first window the rate follows the count; a full
+		 * window's rate keeps throttling for the next window only. */
+		static ice_t ice_params;
+		switch_rtp_pvt_inject_dos_state_t state;
+		switch_call_cause_t cause;
+		switch_time_t opened;
+
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(dos_open(SWITCH_FALSE));
+		memset(&ice_params, 0, sizeof(ice_params));
+		ice_params.cand_idx[IPR_RTP] = 1;
+		ice_params.cands[0][IPR_RTP].component_id = 1;
+		ice_params.cands[0][IPR_RTP].transport = (char *)"udp";
+		ice_params.cands[0][IPR_RTP].priority = 2000000000U;
+		ice_params.cands[0][IPR_RTP].con_addr = (char *)tx_host;
+		ice_params.cands[0][IPR_RTP].con_port = 9;
+		ice_params.cands[0][IPR_RTP].cand_type = (char *)"host";
+		ice_params.cands[0][IPR_RTP].ready = 1;
+		fst_requires(switch_rtp_activate_ice(media_rtp, "localUfrag", "remoteUfrag", "test-local-ice-password",
+			"test-remote-ice-password", IPR_RTP, ICE_VANILLA, &ice_params) == SWITCH_STATUS_SUCCESS);
+
+		opened = switch_micro_time_now();
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, opened) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_send_foreign(dos_stun, sizeof(dos_stun), 520) == 21);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_STUN);
+		fst_check(state.count == 520 && state.pps == 520 && state.first_window);
+		fst_check(state.window_start == opened);
+
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, opened + 1000000) == SWITCH_STATUS_SUCCESS);
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, opened + 1000000) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_send_foreign(dos_stun, sizeof(dos_stun), 1) == 1);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_STUN);
+		fst_check(state.count == 1 && state.pps == 520 && !state.first_window);
+
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, opened + 2000000) == SWITCH_STATUS_SUCCESS);
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, opened + 2000000) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_send_foreign(dos_stun, sizeof(dos_stun), 1) == 0);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_STUN);
+		fst_check(state.count == 1 && state.pps == 1);
+		media_cleanup();
 	}
 	FST_TEST_END()
 

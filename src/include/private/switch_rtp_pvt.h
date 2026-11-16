@@ -188,6 +188,24 @@ typedef struct {
 } switch_rtp_pvt_receive_result_t;
 
 typedef enum {
+	SWITCH_RTP_PVT_INJECT_DOS_RTP = 0,
+	SWITCH_RTP_PVT_INJECT_DOS_RTCP,
+	SWITCH_RTP_PVT_INJECT_DOS_DTLS,
+	SWITCH_RTP_PVT_INJECT_DOS_STUN,
+	SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN
+} switch_rtp_pvt_inject_dos_category_t;
+
+typedef struct {
+	uint32_t count;
+	uint32_t pps;
+	switch_time_t window_start;
+	switch_time_t last_alert;
+	switch_bool_t first_window;
+	switch_bool_t maintain;
+	uint32_t maintenance_runs;
+} switch_rtp_pvt_inject_dos_state_t;
+
+typedef enum {
 	SWITCH_RTP_PVT_DTLS_RESTART_RESET = 0,
 	SWITCH_RTP_PVT_DTLS_RESTART_PRESERVE,
 	SWITCH_RTP_PVT_DTLS_RESTART_EXPIRED,
@@ -272,6 +290,12 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_receive_once(switch_rtp_t *rtp_se
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_media_liveness(switch_rtp_t *rtp_session,
 	switch_time_t *last_media, uint32_t *missed_count);
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_srtp_recv_errors(switch_rtp_t *rtp_session, uint32_t *errors);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_inject_dos_state(switch_rtp_t *rtp_session,
+	switch_rtp_pvt_inject_dos_category_t category, switch_rtp_pvt_inject_dos_state_t *state);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_set_inject_dos_count(switch_rtp_t *rtp_session,
+	switch_rtp_pvt_inject_dos_category_t category, uint32_t count);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_pin_inject_dos_clock(switch_rtp_t *rtp_session, switch_time_t now);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_inject_dos_tick_at(switch_rtp_t *rtp_session, switch_time_t now);
 SWITCH_DECLARE(switch_bool_t) switch_rtp_pvt_should_preserve_active_dtls_tuple(switch_sockaddr_t *current_addr,
 	switch_sockaddr_t *handshake_peer_addr, dtls_state_t dtls_state, switch_bool_t handshake_peer_set, switch_bool_t is_rtcp);
 SWITCH_DECLARE(switch_bool_t) switch_rtp_pvt_ice_selection_complete(const ice_t *ice, switch_bool_t rtcp_muxed);

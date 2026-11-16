@@ -440,8 +440,11 @@ struct switch_rtp_inject_auto_adj_source_s {
 
 typedef struct {
 	const char *name;
-	int count;
-	int pps;
+	/* Datagrams in the current one-second window; saturates. */
+	uint32_t count;
+	/* Rate of the last complete window, or of the open first window. */
+	uint32_t pps;
+	/* Window start; 0 until the next maintenance opens the window. */
 	switch_time_t ts;
 	switch_sockaddr_t *last_address;
 	switch_time_t last_alert_log;
@@ -461,6 +464,12 @@ typedef struct {
 	uint16_t packet_not_advertised_reject_thr;
 	/* Datagrams rejected by the admission checks; wraps, only differences are meaningful. */
 	uint32_t rejected;
+	/* Set when a category counts a datagram; cleared once every category is idle again. */
+	uint8_t maintain;
+	/* Maintenance passes run; wraps, only differences are meaningful. */
+	uint32_t maintenance_runs;
+	/* Tests only: when set, maintenance on the receive path uses this time. */
+	switch_time_t clock_pin;
 } switch_rtp_inject_dos_t;
 
 #define RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN 5
@@ -8444,6 +8453,85 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_srtp_recv_errors(switch_rtp_t
 	return SWITCH_STATUS_SUCCESS;
 }
 
+static void switch_rtp_inject_dos_maintain(switch_rtp_t *rtp_session, switch_time_t now);
+static inline switch_bool_t switch_rtp_inject_dos_due(switch_rtp_t *rtp_session);
+
+static switch_rtp_inject_dos_packet_t *pvt_inject_dos_category(switch_rtp_t *rtp_session,
+	switch_rtp_pvt_inject_dos_category_t category)
+{
+	switch (category) {
+	case SWITCH_RTP_PVT_INJECT_DOS_RTP: return &rtp_session->inject_dos.rtp;
+	case SWITCH_RTP_PVT_INJECT_DOS_RTCP: return &rtp_session->inject_dos.rtcp;
+	case SWITCH_RTP_PVT_INJECT_DOS_DTLS: return &rtp_session->inject_dos.dtls;
+	case SWITCH_RTP_PVT_INJECT_DOS_STUN: return &rtp_session->inject_dos.stun;
+	case SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN: return &rtp_session->inject_dos.unknown;
+	}
+
+	return NULL;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_inject_dos_state(switch_rtp_t *rtp_session,
+	switch_rtp_pvt_inject_dos_category_t category, switch_rtp_pvt_inject_dos_state_t *state)
+{
+	switch_rtp_inject_dos_packet_t *packet;
+
+	if (!rtp_session || !state || !(packet = pvt_inject_dos_category(rtp_session, category))) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	memset(state, 0, sizeof(*state));
+	state->count = packet->count;
+	state->pps = packet->pps;
+	state->window_start = packet->ts;
+	state->last_alert = packet->last_alert_log;
+	state->first_window = packet->init ? SWITCH_TRUE : SWITCH_FALSE;
+	state->maintain = rtp_session->inject_dos.maintain ? SWITCH_TRUE : SWITCH_FALSE;
+	state->maintenance_runs = rtp_session->inject_dos.maintenance_runs;
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_set_inject_dos_count(switch_rtp_t *rtp_session,
+	switch_rtp_pvt_inject_dos_category_t category, uint32_t count)
+{
+	switch_rtp_inject_dos_packet_t *packet;
+
+	if (!rtp_session || !(packet = pvt_inject_dos_category(rtp_session, category))) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	packet->count = count;
+	if (packet->init) {
+		packet->pps = count;
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_pin_inject_dos_clock(switch_rtp_t *rtp_session, switch_time_t now)
+{
+	if (!rtp_session) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	rtp_session->inject_dos.clock_pin = now;
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_inject_dos_tick_at(switch_rtp_t *rtp_session, switch_time_t now)
+{
+	if (!rtp_session) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (switch_rtp_inject_dos_due(rtp_session)) {
+		switch_rtp_inject_dos_maintain(rtp_session, now);
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_receive_once(switch_rtp_t *rtp_session, uint32_t timeout_ms,
 	switch_rtp_pvt_receive_result_t *result)
 {
@@ -11883,15 +11971,14 @@ static int get_recv_payload(switch_rtp_t *rtp_session)
 	return r;
 }
 
-static void switch_rtp_inject_dos_alert_log(switch_rtp_t *rtp_session, switch_rtp_inject_dos_packet_t *packet)
+static void switch_rtp_inject_dos_alert_log(switch_rtp_t *rtp_session, switch_rtp_inject_dos_packet_t *packet, switch_time_t now)
 {
 	char host[100] = { 0 };
-	switch_time_t now = switch_time_now();
 
-	if (now - packet->last_alert_log >= 1000000) {
+	if (!packet->last_alert_log || now - packet->last_alert_log >= 1000000) {
 		switch_print_host(packet->last_address, host, sizeof(host));
 		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR,
-							"Inject DoS of %s packets detected! PPS: [%d] (last packet from: [%s])\n",
+							"Inject DoS of %s packets detected! PPS: [%u] (last packet from: [%s])\n",
 								packet->name, packet->pps, host);
 
 		packet->last_alert_log = now;
@@ -11912,36 +11999,50 @@ static inline void switch_rtp_inject_dos_wipe_recv_msg(switch_rtp_t *rtp_session
 	return;
 }
 
-static void switch_rtp_inject_dos_check(switch_rtp_t *rtp_session, switch_rtp_inject_dos_packet_t *packet, switch_bool_t check_only)
+/* Count one datagram of a category. Fixed work and no clock read: the one-second windows
+ * are opened and closed by switch_rtp_inject_dos_tick() once per receive call. */
+static void switch_rtp_inject_dos_check(switch_rtp_t *rtp_session, switch_rtp_inject_dos_packet_t *packet)
 {
-	switch_time_t now = switch_time_now();
-
-	if (!packet->ts) {
-		packet->ts = now;
-	}
-
-	if (!packet->pps && !check_only) {
+	if (!packet->pps) {
+		/* First datagram after an idle window: the rate follows the count until a full window
+		 * has passed, and the window opens at the next maintenance. */
 		packet->init = 1;
-		packet->ts = now;
+		packet->ts = 0;
 	}
 
-	if (!check_only) {
+	if (packet->count < UINT32_MAX) {
 		packet->count++;
-		switch_cp_addr(packet->last_address, rtp_session->from_addr);
-	}
-
-	if (now - packet->ts >= 1000000) {
-		packet->pps = packet->count;
-		packet->count = 0;
-		packet->init = 0;
-		packet->ts = now;
 	}
 
 	if (packet->init) {
 		packet->pps = packet->count;
 	}
 
+	switch_cp_addr(packet->last_address, rtp_session->from_addr);
+	rtp_session->inject_dos.maintain = 1;
+
 	return;
+}
+
+/* Advance one category's window to now. Returns whether the category is still active. */
+static switch_bool_t switch_rtp_inject_dos_window(switch_rtp_inject_dos_packet_t *packet, switch_time_t now)
+{
+	if (!packet->count && !packet->pps) {
+		packet->init = 0;
+		packet->ts = 0;
+		return SWITCH_FALSE;
+	}
+
+	if (!packet->ts || now < packet->ts) {
+		packet->ts = now;
+	} else if (now - packet->ts >= 1000000) {
+		packet->pps = packet->count;
+		packet->count = 0;
+		packet->init = 0;
+		packet->ts = now;
+	}
+
+	return SWITCH_TRUE;
 }
 
 static inline void switch_rtp_inject_auto_adj_lru_unlink(switch_rtp_inject_dos_packet_t *packet, switch_rtp_inject_auto_adj_source_t *src)
@@ -11986,7 +12087,9 @@ static int switch_rtp_inject_auto_adj_check(switch_rtp_t *rtp_session, switch_rt
 		return 0;
 	}
 
-	now = switch_time_now();
+	/* Per-ptime windows need the time of each packet; this runs only for sources outside the
+	 * SDP address while the opt-in learning window is open. */
+	now = switch_micro_time_now();
 
 	src = switch_core_hash_find(packet->auto_adj_sources, src_host);
 	if (!src) {
@@ -12022,9 +12125,6 @@ static int switch_rtp_inject_auto_adj_check(switch_rtp_t *rtp_session, switch_rt
 		src->count = 0;
 		src->init = 0;
 		src->ts = now;
-		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG2,
-			"[%d] packets per [%ums] ptime from [%s]. SDP advertised IP: [%s]\n",
-			src->pppt, rtp_session->ms_per_packet / 1000, src_host, rtp_session->remote_host_str);
 	}
 
 	if (src->init) {
@@ -12036,9 +12136,8 @@ static int switch_rtp_inject_auto_adj_check(switch_rtp_t *rtp_session, switch_rt
 	return pppt;
 }
 
-static void switch_rtp_inject_auto_adj_cleanup(switch_rtp_inject_dos_packet_t *packet, switch_time_t ptime_us)
+static void switch_rtp_inject_auto_adj_cleanup(switch_rtp_inject_dos_packet_t *packet, switch_time_t ptime_us, switch_time_t now)
 {
-	switch_time_t now;
 	switch_rtp_inject_auto_adj_source_t *src;
 	switch_time_t age_limit;
 	switch_time_t safe_min = 0;
@@ -12065,8 +12164,6 @@ static void switch_rtp_inject_auto_adj_cleanup(switch_rtp_inject_dos_packet_t *p
 		age_limit = safe_min;
 	}
 
-	now = switch_time_now();
-
 	while ((src = packet->lru_head) != NULL && now - src->last_seen > age_limit) {
 		packet->lru_head = src->lru_next;
 		if (packet->lru_head) {
@@ -12080,39 +12177,58 @@ static void switch_rtp_inject_auto_adj_cleanup(switch_rtp_inject_dos_packet_t *p
 	}
 }
 
+static void switch_rtp_inject_dos_maintain(switch_rtp_t *rtp_session, switch_time_t now)
+{
+	switch_rtp_inject_dos_t *dos = &rtp_session->inject_dos;
+	struct {
+		switch_rtp_inject_dos_packet_t *packet;
+		uint32_t alert_threshold;
+	} categories[] = {
+		{ &dos->rtp, INJECT_DOS_PPS_RTP_ALERT_THRESHOLD },
+		{ &dos->rtcp, INJECT_DOS_PPS_OTHER_ALERT_THRESHOLD },
+		{ &dos->dtls, INJECT_DOS_PPS_OTHER_ALERT_THRESHOLD },
+		{ &dos->stun, INJECT_DOS_PPS_OTHER_ALERT_THRESHOLD },
+		{ &dos->unknown, INJECT_DOS_PPS_OTHER_ALERT_THRESHOLD }
+	};
+	switch_bool_t active = SWITCH_FALSE;
+	size_t i;
+
+	dos->maintenance_runs++;
+
+	if (dos->maintain) {
+		for (i = 0; i < sizeof(categories) / sizeof(categories[0]); i++) {
+			if (switch_rtp_inject_dos_window(categories[i].packet, now)) {
+				active = SWITCH_TRUE;
+			}
+
+			if (categories[i].packet->pps > categories[i].alert_threshold) {
+				switch_rtp_inject_dos_alert_log(rtp_session, categories[i].packet, now);
+			}
+		}
+
+		dos->maintain = active ? 1 : 0;
+	}
+
+	if (dos->packet_not_advertised_reject_thr >= RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN) {
+		switch_rtp_inject_auto_adj_cleanup(&dos->rtp, (switch_time_t)rtp_session->ms_per_packet, now);
+	}
+}
+
+/* Runs where a receive pass finishes its admission checks, whatever it read: accepted,
+ * rejected or nothing, and on the retry-limit exit. Ordinary media with no rejected traffic and
+ * no tracked learning sources costs two tests here; otherwise one clock sample serves every
+ * category. */
+static inline switch_bool_t switch_rtp_inject_dos_due(switch_rtp_t *rtp_session)
+{
+	return (rtp_session->inject_dos.maintain || rtp_session->inject_dos.rtp.auto_adj_sources_count) ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
 static inline void switch_rtp_inject_dos_tick(switch_rtp_t *rtp_session)
 {
-	switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.rtp, SWITCH_TRUE);
-	switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.rtcp, SWITCH_TRUE);
-	switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.dtls, SWITCH_TRUE);
-	switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.stun, SWITCH_TRUE);
-	switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.unknown, SWITCH_TRUE);
-
-	if (rtp_session->inject_dos.rtp.pps > INJECT_DOS_PPS_RTP_ALERT_THRESHOLD) {
-		switch_rtp_inject_dos_alert_log(rtp_session, &rtp_session->inject_dos.rtp);
+	if (switch_rtp_inject_dos_due(rtp_session)) {
+		switch_rtp_inject_dos_maintain(rtp_session, rtp_session->inject_dos.clock_pin ?
+			rtp_session->inject_dos.clock_pin : switch_micro_time_now());
 	}
-
-	if (rtp_session->inject_dos.rtcp.pps > INJECT_DOS_PPS_OTHER_ALERT_THRESHOLD) {
-		switch_rtp_inject_dos_alert_log(rtp_session, &rtp_session->inject_dos.rtcp);
-	}
-
-	if (rtp_session->inject_dos.dtls.pps > INJECT_DOS_PPS_OTHER_ALERT_THRESHOLD) {
-		switch_rtp_inject_dos_alert_log(rtp_session, &rtp_session->inject_dos.dtls);
-	}
-
-	if (rtp_session->inject_dos.stun.pps > INJECT_DOS_PPS_OTHER_ALERT_THRESHOLD) {
-		switch_rtp_inject_dos_alert_log(rtp_session, &rtp_session->inject_dos.stun);
-	}
-
-	if (rtp_session->inject_dos.unknown.pps > INJECT_DOS_PPS_OTHER_ALERT_THRESHOLD) {
-		switch_rtp_inject_dos_alert_log(rtp_session, &rtp_session->inject_dos.unknown);
-	}
-
-	if (rtp_session->inject_dos.packet_not_advertised_reject_thr >= RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN) {
-		switch_rtp_inject_auto_adj_cleanup(&rtp_session->inject_dos.rtp, (switch_time_t)rtp_session->ms_per_packet);
-	}
-
-	return;
 }
 
 static switch_bool_t rtp_is_remote_address_advertised_host(switch_rtp_t *rtp_session, const char *tx_host)
@@ -12154,6 +12270,8 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 		rtp_session->punts++;
 		rtp_session->clean = 0;
 		*bytes = 0;
+		/* Datagrams counted before the retries ran out still need their window serviced. */
+		switch_rtp_inject_dos_tick(rtp_session);
 		return SWITCH_STATUS_BREAK;
 	}
 
@@ -12326,7 +12444,7 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 						switch_mutex_unlock(rtp_session->ice_mutex);
 					}
 					packet = rtp_session->has_rtp ? &rtp_session->inject_dos.rtp : &rtp_session->inject_dos.rtcp;
-					switch_rtp_inject_dos_check(rtp_session, packet, SWITCH_FALSE);
+					switch_rtp_inject_dos_check(rtp_session, packet);
 					goto inject_dos_reject;
 				}
 
@@ -12377,7 +12495,7 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 						* so we can't simply ignore it here.
 						* Let's check the rate of those packets and decide.
 						**/
-					switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.stun, SWITCH_FALSE);
+					switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.stun);
 
 					if (rtp_session->inject_dos.stun.pps < INJECT_DOS_PPS_STUN_REJECT_THRESHOLD) {
 						rtp_note_admitted_activity(rtp_session);
@@ -12391,13 +12509,13 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 				} else if (rtp_session->has_dtls || rtp_session->has_ice) {
 					/* we don't expect STUN/DTLS if not using ICE. Ignore it! */
 					packet = rtp_session->has_dtls ? &rtp_session->inject_dos.dtls : &rtp_session->inject_dos.stun;
-					switch_rtp_inject_dos_check(rtp_session, packet, SWITCH_FALSE);
+					switch_rtp_inject_dos_check(rtp_session, packet);
 					goto inject_dos_reject;
 				}
 
 				if (!rtp_session->has_rtp && !rtp_session->has_rtcp) {
 					/* we don't want any other non-rtp packet at all. Ignore it! */
-					switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.unknown, SWITCH_FALSE);
+					switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.unknown);
 					goto inject_dos_reject;
 				}
 			}
@@ -12413,7 +12531,6 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 					int src_pppt = switch_rtp_inject_auto_adj_check(rtp_session, &rtp_session->inject_dos.rtp, rtp_session->from_host_str);
 
 					if (src_pppt >= rtp_session->inject_dos.packet_not_advertised_reject_thr) {
-						switch_cond_next();
 						goto inject_dos_reject;
 					}
 				}
