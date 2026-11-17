@@ -496,6 +496,8 @@ typedef struct {
 	uint32_t maintenance_runs;
 	/* Tests only: when set, maintenance on the receive path uses this time. */
 	switch_time_t clock_pin;
+	/* The packet time in microseconds, set at creation and on every interval change. */
+	switch_time_t ptime_us;
 } switch_rtp_inject_dos_t;
 
 #define RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN 5
@@ -8491,6 +8493,8 @@ static switch_rtp_inject_auto_adj_source_t *switch_rtp_inject_auto_adj_find(swit
 static switch_bool_t switch_rtp_inject_auto_adj_check(switch_rtp_t *rtp_session, switch_rtp_inject_dos_packet_t *packet,
 	const char *src_host, switch_time_t now);
 static switch_time_t switch_rtp_inject_auto_adj_age_limit(uint32_t count, switch_time_t ptime_us);
+static inline switch_time_t switch_rtp_inject_ptime_us(switch_rtp_t *rtp_session);
+static void switch_rtp_inject_auto_adj_configure(switch_rtp_t *rtp_session, switch_channel_t *channel, switch_bool_t table_fails);
 
 static switch_rtp_inject_dos_packet_t *pvt_inject_dos_category(switch_rtp_t *rtp_session,
 	switch_rtp_pvt_inject_dos_category_t category)
@@ -8586,7 +8590,10 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_state(switch_rtp_t *
 	state->probes = RTP_AUTO_ADJ_SOURCE_PROBES;
 	state->expire_per_step = RTP_AUTO_ADJ_SOURCE_EXPIRE_PER_STEP;
 	state->untracked = packet->auto_adj_untracked;
-	state->age_limit = switch_rtp_inject_auto_adj_age_limit(packet->auto_adj_sources_count, (switch_time_t)rtp_session->ms_per_packet);
+	state->age_limit = switch_rtp_inject_auto_adj_age_limit(packet->auto_adj_sources_count, switch_rtp_inject_ptime_us(rtp_session));
+	state->threshold = rtp_session->inject_dos.packet_not_advertised_reject_thr;
+	state->wait_for_advertised_us = rtp_session->autoadj_wait_for_advertised_interval;
+	state->ptime_us = switch_rtp_inject_ptime_us(rtp_session);
 
 	if (packet->auto_adj_sources) {
 		for (i = 0; i < RTP_AUTO_ADJ_SOURCE_SLOTS; i++) {
@@ -8657,6 +8664,18 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_drop_auto_adj_table(switch_rtp_t 
 	rtp_session->inject_dos.rtp.lru_head = NULL;
 	rtp_session->inject_dos.rtp.lru_tail = NULL;
 	rtp_session->inject_dos.rtp.auto_adj_sources_count = 0;
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_auto_adj_reconfigure(switch_rtp_t *rtp_session, switch_bool_t table_fails)
+{
+	if (!rtp_session) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	switch_rtp_inject_auto_adj_configure(rtp_session,
+		rtp_session->session ? switch_core_session_get_channel(rtp_session->session) : NULL, table_fails);
 
 	return SWITCH_STATUS_SUCCESS;
 }
@@ -9954,6 +9973,8 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_change_interval(switch_rtp_t *rtp_ses
 	}
 
 	switch_rtp_set_interval(rtp_session, ms_per_packet, samples_per_interval);
+	/* Callers pass microseconds here, whatever unit the session was created with. */
+	rtp_session->inject_dos.ptime_us = ms_per_packet;
 
 	if (change_timer && rtp_session->timer_name) {
 		READ_INC(rtp_session);
@@ -10146,6 +10167,7 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_create(switch_rtp_t **new_rtp_session
 
 	switch_rtp_set_interval(rtp_session, ms_per_pkt, samples_per_interval);
 	rtp_session->conf_samples_per_interval = samples_per_interval;
+	rtp_session->inject_dos.ptime_us = us_per_packet;
 
 	if (rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] && zstr(timer_name)) {
 		timer_name = "soft";
@@ -10258,6 +10280,8 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_create(switch_rtp_t **new_rtp_session
 		}
 	}
 
+	switch_rtp_inject_auto_adj_configure(rtp_session, channel, SWITCH_FALSE);
+
 	rtp_session->ready = 1;
 	*new_rtp_session = rtp_session;
 
@@ -10265,30 +10289,6 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_create(switch_rtp_t **new_rtp_session
 	 * once setup completes successfully, not here. Creating it before
 	 * set_local_address / set_remote_address would register a probe on a
 	 * session that switch_rtp_new abandons on a failed bind/retry. */
-	rtp_session->autoadj_wait_for_advertised_interval = 0;
-	rtp_session->inject_dos.packet_not_advertised_reject_thr = 0;
-
-	if (channel) {
-		const char *var = switch_channel_get_variable(channel, "rtp_auto_adjustment_wait_for_advertised_ms");
-
-		if (!zstr(var) && switch_is_number(var)) {
-			rtp_session->autoadj_wait_for_advertised_interval = atoi(var) * 1000;
-		}
-
-		var = switch_channel_get_variable(channel, "rtp_packet_not_advertised_reject_threshold");
-		if (!zstr(var) && switch_is_number(var)) {
-			int tmp = atoi(var);
-
-			if (tmp >= RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN && tmp <= UINT16_MAX) {
-				rtp_session->inject_dos.packet_not_advertised_reject_thr = (uint16_t)tmp;
-				rtp_session->inject_dos.rtp.auto_adj_sources = switch_rtp_inject_auto_adj_table_new(rtp_session->pool);
-			} else if (tmp) {
-				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_WARNING,
-					"Ignoring rtp_packet_not_advertised_reject_threshold. Value [%d] is out of range [%d, %d]; feature not enabled\n",
-					tmp, RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN, UINT16_MAX);
-			}
-		}
-	}
 
 	return SWITCH_STATUS_SUCCESS;
 }
@@ -12362,7 +12362,7 @@ static switch_bool_t switch_rtp_inject_auto_adj_check(switch_rtp_t *rtp_session,
 
 	src->count++;
 
-	if (now - src->ts >= rtp_session->ms_per_packet) {
+	if (now - src->ts >= switch_rtp_inject_ptime_us(rtp_session)) {
 		src->pppt = src->count;
 		src->count = 0;
 		src->init = 0;
@@ -12374,6 +12374,93 @@ static switch_bool_t switch_rtp_inject_auto_adj_check(switch_rtp_t *rtp_session,
 	}
 
 	return src->pppt >= rtp_session->inject_dos.packet_not_advertised_reject_thr ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+/* The packet time in microseconds. ms_per_packet holds milliseconds after a creation with
+ * SWITCH_RTP_FLAG_USE_MILLISECONDS_PER_PACKET and microseconds after an interval change, with the
+ * flag still set, so the unit is recorded where each value is written. */
+static inline switch_time_t switch_rtp_inject_ptime_us(switch_rtp_t *rtp_session)
+{
+	return rtp_session->inject_dos.ptime_us;
+}
+
+/* A whole decimal number in [0, max]: digits only, no sign, spaces or fraction. */
+static switch_bool_t switch_rtp_parse_config_uint(const char *str, uint32_t max, uint32_t *value)
+{
+	uint64_t v = 0;
+	const char *p;
+
+	if (zstr(str)) {
+		return SWITCH_FALSE;
+	}
+
+	for (p = str; *p; p++) {
+		if (*p < '0' || *p > '9') {
+			return SWITCH_FALSE;
+		}
+
+		v = v * 10 + (uint64_t)(*p - '0');
+
+		if (v > max) {
+			return SWITCH_FALSE;
+		}
+	}
+
+	*value = (uint32_t)v;
+
+	return SWITCH_TRUE;
+}
+
+/* Reads the learning-window settings, once, before the session is published. An unset or zero
+ * value leaves its feature off. A value that is not valid leaves it off with a warning. An enabled
+ * threshold without its source table rejects every untracked source and says so. */
+static void switch_rtp_inject_auto_adj_configure(switch_rtp_t *rtp_session, switch_channel_t *channel, switch_bool_t table_fails)
+{
+	switch_rtp_inject_dos_packet_t *packet = &rtp_session->inject_dos.rtp;
+	const char *var;
+	uint32_t value;
+
+	rtp_session->autoadj_wait_for_advertised_interval = 0;
+	rtp_session->inject_dos.packet_not_advertised_reject_thr = 0;
+	packet->auto_adj_sources = NULL;
+	packet->lru_head = NULL;
+	packet->lru_tail = NULL;
+	packet->auto_adj_sources_count = 0;
+	packet->auto_adj_untracked = 0;
+
+	if (!channel) {
+		return;
+	}
+
+	if (!zstr(var = switch_channel_get_variable(channel, "rtp_auto_adjustment_wait_for_advertised_ms"))) {
+		if (switch_rtp_parse_config_uint(var, UINT32_MAX / 1000, &value)) {
+			rtp_session->autoadj_wait_for_advertised_interval = value * 1000;
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_WARNING,
+				"Ignoring rtp_auto_adjustment_wait_for_advertised_ms [%s]: not a whole number of milliseconds in [0, %u]; "
+				"not waiting for the advertised address\n", var, UINT32_MAX / 1000);
+		}
+	}
+
+	if (!zstr(var = switch_channel_get_variable(channel, "rtp_packet_not_advertised_reject_threshold"))) {
+		if (!switch_rtp_parse_config_uint(var, UINT16_MAX, &value) || (value && value < RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN)) {
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_WARNING,
+				"Ignoring rtp_packet_not_advertised_reject_threshold [%s]: not 0 or a whole number in [%d, %d]; feature not enabled\n",
+				var, RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN, UINT16_MAX);
+		} else if (value && !switch_rtp_inject_ptime_us(rtp_session)) {
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_WARNING,
+				"Ignoring rtp_packet_not_advertised_reject_threshold [%s]: the session has no packet time; feature not enabled\n", var);
+		} else if (value) {
+			rtp_session->inject_dos.packet_not_advertised_reject_thr = (uint16_t)value;
+			packet->auto_adj_sources = table_fails ? NULL : switch_rtp_inject_auto_adj_table_new(rtp_session->pool);
+
+			if (!packet->auto_adj_sources) {
+				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR,
+					"No source table for rtp_packet_not_advertised_reject_threshold; the learning check rejects every "
+					"untracked source outside the SDP address\n");
+			}
+		}
+	}
 }
 
 static switch_time_t switch_rtp_inject_auto_adj_age_limit(uint32_t count, switch_time_t ptime_us)
@@ -12456,7 +12543,7 @@ static void switch_rtp_inject_dos_maintain(switch_rtp_t *rtp_session, switch_tim
 	}
 
 	if (dos->packet_not_advertised_reject_thr >= RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN) {
-		switch_rtp_inject_auto_adj_cleanup(&dos->rtp, (switch_time_t)rtp_session->ms_per_packet, now);
+		switch_rtp_inject_auto_adj_cleanup(&dos->rtp, switch_rtp_inject_ptime_us(rtp_session), now);
 	}
 }
 

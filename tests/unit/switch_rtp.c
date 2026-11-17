@@ -43,6 +43,7 @@ static payload_map_t media_map, *media_maps = &media_map;
 static switch_port_t media_port;
 static int media_fd = -1, media_fork_fd = -1, media_foreign_fd = -1;
 static int media_learn_fd[2] = { -1, -1 };
+static int media_ms_ptime = 0; /* create with SWITCH_RTP_FLAG_USE_MILLISECONDS_PER_PACKET and a 20 ms ptime */
 static srtp_t media_srtp_tx = NULL; /* test-side SRTP sender; freed by media_cleanup */
 
 static void media_cleanup(void)
@@ -65,6 +66,7 @@ static void media_cleanup(void)
 	if (media_learn_fd[0] >= 0) close(media_learn_fd[0]);
 	if (media_learn_fd[1] >= 0) close(media_learn_fd[1]);
 	media_learn_fd[0] = media_learn_fd[1] = -1;
+	media_ms_ptime = 0;
 	media_poll = NULL;
 	if (media_pool) switch_core_destroy_memory_pool(&media_pool);
 	if (media_session) {
@@ -160,7 +162,8 @@ static switch_bool_t media_open(int timed)
 	media_fd = make_udp_sink(&peer_port);
 	if (media_fd < 0 || !(media_port = switch_rtp_request_port(rx_host))) return SWITCH_FALSE;
 	test_flags[SWITCH_RTP_FLAG_USE_TIMER] = timed;
-	media_rtp = switch_rtp_new(rx_host, media_port, tx_host, peer_port, 0, 160, 20000,
+	test_flags[SWITCH_RTP_FLAG_USE_MILLISECONDS_PER_PACKET] = media_ms_ptime;
+	media_rtp = switch_rtp_new(rx_host, media_port, tx_host, peer_port, 0, 160, media_ms_ptime ? 20 : 20000,
 		test_flags, timed ? "soft" : NULL, &error, media_pool);
 	if (!media_rtp) return SWITCH_FALSE;
 	switch_rtp_clear_flag(media_rtp, SWITCH_RTP_FLAG_PAUSE);
@@ -338,6 +341,13 @@ static switch_bool_t learn_open(const char *threshold)
 			"rtp_packet_not_advertised_reject_threshold", threshold);
 	}
 	return dos_open(SWITCH_FALSE);
+}
+
+/* Sets (or with NULL clears) a learning setting and reads the settings again. */
+static switch_bool_t learn_reconfigure(const char *name, const char *value, switch_bool_t table_fails)
+{
+	switch_channel_set_variable(switch_core_session_get_channel(media_session), name, value);
+	return switch_rtp_pvt_auto_adj_reconfigure(media_rtp, table_fails) == SWITCH_STATUS_SUCCESS;
 }
 
 static const char *learn_host(char *buf, size_t len, uint32_t i)
@@ -3378,6 +3388,137 @@ FST_TEARDOWN_END()
 		state = learn_state();
 		fst_check(!state.available && state.untracked == 1);
 
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_config_threshold_values)
+	{
+		/* Only 0 or a whole number in [5, 65535] is taken; anything else leaves the check off. */
+		static const struct {
+			const char *value;
+			uint32_t threshold;
+		} cases[] = {
+			{ NULL, 0 }, { "", 0 }, { "0", 0 }, { "4", 0 }, { "5", 5 }, { "65535", 65535 },
+			{ "65536", 0 }, { "-5", 0 }, { "+5", 0 }, { " 5", 0 }, { "5 ", 0 }, { "5.9", 0 },
+			{ "5x", 0 }, { "0x10", 0 }, { "4294967301", 0 }, { "99999999999999999999999", 0 }
+		};
+		switch_rtp_pvt_auto_adj_state_t state;
+		size_t i;
+
+		fst_requires(learn_open("65536"));
+		state = learn_state();
+		fst_check(state.threshold == 0 && !state.available);
+		fst_check(learn_check("198.18.0.1", 1000000) == -1);
+
+		for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+			fst_requires(learn_reconfigure("rtp_packet_not_advertised_reject_threshold", cases[i].value, SWITCH_FALSE));
+			state = learn_state();
+			fst_check_int_equals(state.threshold, cases[i].threshold);
+			fst_check(state.available == (cases[i].threshold ? SWITCH_TRUE : SWITCH_FALSE));
+			fst_check(state.tracked == 0 && state.untracked == 0);
+		}
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_config_wait_for_advertised_values)
+	{
+		/* Milliseconds in [0, UINT32_MAX / 1000], stored in microseconds; anything else is off. */
+		static const struct {
+			const char *value;
+			uint32_t us;
+		} cases[] = {
+			{ NULL, 0 }, { "0", 0 }, { "1", 1000 }, { "250", 250000 }, { "4294967", 4294967000U },
+			{ "4294968", 0 }, { "-1", 0 }, { "1.5", 0 }, { "250ms", 0 }, { "99999999999", 0 }
+		};
+		size_t i;
+
+		fst_requires(learn_open(NULL));
+		for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+			fst_requires(learn_reconfigure("rtp_auto_adjustment_wait_for_advertised_ms", cases[i].value, SWITCH_FALSE));
+			fst_check_int_equals(learn_state().wait_for_advertised_us, cases[i].us);
+		}
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_config_without_channel)
+	{
+		/* A session created without a channel has both settings off and no table. */
+		switch_rtp_pvt_auto_adj_state_t state;
+
+		fst_requires(dos_open(SWITCH_FALSE));
+		state = learn_state();
+		fst_check(state.threshold == 0 && state.wait_for_advertised_us == 0 && !state.available);
+		fst_check(state.ptime_us == 20000);
+		fst_check(learn_check("198.18.0.1", 1000000) == -1);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_config_table_failure_rejects)
+	{
+		/* An enabled threshold whose table could not be set up keeps the threshold and rejects
+		 * every untracked source instead of admitting it. */
+		switch_rtp_pvt_auto_adj_state_t state;
+
+		fst_requires(learn_open("5"));
+		fst_requires(learn_reconfigure("rtp_packet_not_advertised_reject_threshold", "5", SWITCH_TRUE));
+		state = learn_state();
+		fst_check(state.threshold == 5 && !state.available);
+		fst_check(learn_check("198.18.0.1", 1000000) == 1);
+		fst_check(learn_check("198.18.0.2", 1000001) == 1);
+		fst_check_int_equals(learn_state().untracked, 2);
+
+		fst_requires(learn_reconfigure("rtp_packet_not_advertised_reject_threshold", "5", SWITCH_FALSE));
+		state = learn_state();
+		fst_check(state.threshold == 5 && state.available && state.untracked == 0);
+		fst_check(learn_check("198.18.0.1", 1000000) == 0);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_ptime_in_microseconds)
+	{
+		/* The per-ptime window is the packet time in microseconds whichever unit the session was
+		 * created with: five packets 1 ms apart inside one 20 ms window reach the threshold. */
+		const switch_time_t t0 = 1000000000;
+		switch_rtp_pvt_auto_adj_state_t state;
+		int pass, i;
+
+		for (pass = 0; pass < 2; pass++) {
+			media_ms_ptime = pass;
+			fst_requires(learn_open("5"));
+			state = learn_state();
+			fst_check_int_equals(state.ptime_us, 20000);
+			fst_check(state.available && state.threshold == 5);
+
+			for (i = 0; i < 4; i++) {
+				fst_check(learn_check("198.18.0.1", t0 + i * 1000) == 0);
+			}
+			fst_check(learn_check("198.18.0.1", t0 + 4 * 1000) == 1);
+			media_cleanup();
+		}
+
+		/* An interval change passes microseconds even on a session created with milliseconds, as
+		 * switch_core_media_set_codec does: 31 ms apart is one packet per 30 ms window. */
+		media_ms_ptime = 1;
+		fst_requires(learn_open("5"));
+		fst_requires(switch_rtp_change_interval(media_rtp, 30000, 240) == SWITCH_STATUS_SUCCESS);
+		fst_check_int_equals(learn_state().ptime_us, 30000);
+		for (i = 0; i < 8; i++) {
+			fst_check(learn_check("198.18.0.2", t0 + i * 31000) == 0);
+		}
+		for (i = 0; i < 4; i++) {
+			fst_check(learn_check("198.18.0.3", t0 + i * 1000) == 0);
+		}
+		fst_check(learn_check("198.18.0.3", t0 + 4 * 1000) == 1);
+
+		/* The age-limit floor is four packet times of the new interval. */
+		fst_requires(switch_rtp_change_interval(media_rtp, 2000000, 16000) == SWITCH_STATUS_SUCCESS);
+		state = learn_state();
+		fst_check(state.ptime_us == 2000000 && state.age_limit == 8000000);
 		media_cleanup();
 	}
 	FST_TEST_END()

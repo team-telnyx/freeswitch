@@ -215,6 +215,9 @@ typedef struct {
 	uint32_t untracked;
 	uint32_t tombstones;
 	switch_time_t age_limit;
+	uint32_t threshold;
+	uint32_t wait_for_advertised_us;
+	switch_time_t ptime_us;
 } switch_rtp_pvt_auto_adj_state_t;
 
 typedef enum {
@@ -315,6 +318,7 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_source(switch_rtp_t 
 	int *pppt, switch_time_t *last_seen);
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_home_slot(switch_rtp_t *rtp_session, const char *host, uint32_t *slot);
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_drop_auto_adj_table(switch_rtp_t *rtp_session);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_auto_adj_reconfigure(switch_rtp_t *rtp_session, switch_bool_t table_fails);
 SWITCH_DECLARE(switch_bool_t) switch_rtp_pvt_should_preserve_active_dtls_tuple(switch_sockaddr_t *current_addr,
 	switch_sockaddr_t *handshake_peer_addr, dtls_state_t dtls_state, switch_bool_t handshake_peer_set, switch_bool_t is_rtcp);
 SWITCH_DECLARE(switch_bool_t) switch_rtp_pvt_ice_selection_complete(const ice_t *ice, switch_bool_t rtcp_muxed);
