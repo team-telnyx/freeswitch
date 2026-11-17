@@ -205,6 +205,18 @@ typedef struct {
 	uint32_t maintenance_runs;
 } switch_rtp_pvt_inject_dos_state_t;
 
+typedef struct {
+	switch_bool_t available;
+	uint32_t tracked;
+	uint32_t capacity;
+	uint32_t slots;
+	uint32_t probes;
+	uint32_t expire_per_step;
+	uint32_t untracked;
+	uint32_t tombstones;
+	switch_time_t age_limit;
+} switch_rtp_pvt_auto_adj_state_t;
+
 typedef enum {
 	SWITCH_RTP_PVT_DTLS_RESTART_RESET = 0,
 	SWITCH_RTP_PVT_DTLS_RESTART_PRESERVE,
@@ -296,6 +308,13 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_set_inject_dos_count(switch_rtp_t
 	switch_rtp_pvt_inject_dos_category_t category, uint32_t count);
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_pin_inject_dos_clock(switch_rtp_t *rtp_session, switch_time_t now);
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_inject_dos_tick_at(switch_rtp_t *rtp_session, switch_time_t now);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_state(switch_rtp_t *rtp_session, switch_rtp_pvt_auto_adj_state_t *state);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_auto_adj_check_at(switch_rtp_t *rtp_session, const char *host,
+	switch_time_t now, switch_bool_t *reject);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_source(switch_rtp_t *rtp_session, const char *host,
+	int *pppt, switch_time_t *last_seen);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_home_slot(switch_rtp_t *rtp_session, const char *host, uint32_t *slot);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_drop_auto_adj_table(switch_rtp_t *rtp_session);
 SWITCH_DECLARE(switch_bool_t) switch_rtp_pvt_should_preserve_active_dtls_tuple(switch_sockaddr_t *current_addr,
 	switch_sockaddr_t *handshake_peer_addr, dtls_state_t dtls_state, switch_bool_t handshake_peer_set, switch_bool_t is_rtcp);
 SWITCH_DECLARE(switch_bool_t) switch_rtp_pvt_ice_selection_complete(const ice_t *ice, switch_bool_t rtcp_muxed);

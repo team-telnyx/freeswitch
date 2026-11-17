@@ -427,16 +427,40 @@ struct trickle_cb_ctx {
 static switch_status_t parse_cand_line(const char *line, switch_rtp_ice_cand_t *out);
 typedef struct switch_rtp_inject_auto_adj_source_s switch_rtp_inject_auto_adj_source_t;
 
+/* Learning-source tracking capacity. The index has four times as many slots as there are entries,
+ * and a source sits within RTP_AUTO_ADJ_SOURCE_PROBES slots of its home slot, so a lookup or an
+ * insert touches at most that many slots. */
+#define RTP_AUTO_ADJ_SOURCES_MAX 256
+#define RTP_AUTO_ADJ_SOURCE_SLOTS 1024
+#define RTP_AUTO_ADJ_SOURCE_PROBES 8
+/* Expired sources removed per maintenance pass. */
+#define RTP_AUTO_ADJ_SOURCE_EXPIRE_PER_STEP 8
+#define RTP_AUTO_ADJ_SLOT_EMPTY 0
+#define RTP_AUTO_ADJ_SLOT_TOMBSTONE UINT16_MAX
+
 struct switch_rtp_inject_auto_adj_source_s {
 	int count;
 	int pppt;
 	switch_time_t ts;
 	uint8_t init;
 	switch_time_t last_seen;
+	/* Index slot that holds this entry. */
+	uint16_t slot;
 	switch_rtp_inject_auto_adj_source_t *lru_prev;
+	/* Next in the expiry order, or next free entry. */
 	switch_rtp_inject_auto_adj_source_t *lru_next;
 	char key[50];
 };
+
+/* Allocated once, at creation, when the opt-in is enabled. Index slots hold an entry number plus
+ * one, RTP_AUTO_ADJ_SLOT_EMPTY or RTP_AUTO_ADJ_SLOT_TOMBSTONE. */
+typedef struct {
+	switch_rtp_inject_auto_adj_source_t entries[RTP_AUTO_ADJ_SOURCES_MAX];
+	uint16_t slots[RTP_AUTO_ADJ_SOURCE_SLOTS];
+	switch_rtp_inject_auto_adj_source_t *free_list;
+	/* Per-session seed for the home-slot hash. */
+	uint32_t seed;
+} switch_rtp_inject_auto_adj_table_t;
 
 typedef struct {
 	const char *name;
@@ -449,10 +473,12 @@ typedef struct {
 	switch_sockaddr_t *last_address;
 	switch_time_t last_alert_log;
 	uint8_t init;
-	switch_hash_t *auto_adj_sources;
+	switch_rtp_inject_auto_adj_table_t *auto_adj_sources;
 	switch_rtp_inject_auto_adj_source_t *lru_head;
 	switch_rtp_inject_auto_adj_source_t *lru_tail;
 	uint32_t auto_adj_sources_count;
+	/* Datagrams rejected because their source could not be tracked; wraps. */
+	uint32_t auto_adj_untracked;
 } switch_rtp_inject_dos_packet_t;
 
 typedef struct {
@@ -475,8 +501,10 @@ typedef struct {
 #define RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN 5
 #define RTP_AUTO_ADJ_SOURCE_AGE_LIMIT_MAX_US 5000000
 #define RTP_AUTO_ADJ_SOURCE_AGE_LIMIT_MIN_US 500000
-#define RTP_AUTO_ADJ_SOURCE_PRESSURE_LOW 1024
-#define RTP_AUTO_ADJ_SOURCE_PRESSURE_HIGH 16384
+/* Expiry shortens linearly from the maximum to the minimum age as the table fills, from a
+ * sixteenth of capacity (the proportion upstream used) to full. */
+#define RTP_AUTO_ADJ_SOURCE_PRESSURE_LOW (RTP_AUTO_ADJ_SOURCES_MAX / 16)
+#define RTP_AUTO_ADJ_SOURCE_PRESSURE_HIGH RTP_AUTO_ADJ_SOURCES_MAX
 #define RTP_AUTO_ADJ_SOURCE_AGE_LIMIT_PTIME_FACTOR 4
 
 /* Each component owns an unresolved episode and a bounded replay cache. */
@@ -497,6 +525,8 @@ typedef struct {
 	uint8_t failed;
 	switch_ice_controlling_lock_component_t component[2];
 } switch_ice_controlling_lock_t;
+
+static switch_rtp_inject_auto_adj_table_t *switch_rtp_inject_auto_adj_table_new(switch_memory_pool_t *pool);
 
 struct switch_rtp {
 	switch_rtp_pvt_dtls_destination_hook_t dtls_destination_hook;
@@ -8455,6 +8485,12 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_srtp_recv_errors(switch_rtp_t
 
 static void switch_rtp_inject_dos_maintain(switch_rtp_t *rtp_session, switch_time_t now);
 static inline switch_bool_t switch_rtp_inject_dos_due(switch_rtp_t *rtp_session);
+static inline uint32_t switch_rtp_inject_auto_adj_home(const switch_rtp_inject_auto_adj_table_t *table, const char *key);
+static switch_rtp_inject_auto_adj_source_t *switch_rtp_inject_auto_adj_find(switch_rtp_inject_dos_packet_t *packet,
+	const char *src_host, switch_bool_t insert);
+static switch_bool_t switch_rtp_inject_auto_adj_check(switch_rtp_t *rtp_session, switch_rtp_inject_dos_packet_t *packet,
+	const char *src_host, switch_time_t now);
+static switch_time_t switch_rtp_inject_auto_adj_age_limit(uint32_t count, switch_time_t ptime_us);
 
 static switch_rtp_inject_dos_packet_t *pvt_inject_dos_category(switch_rtp_t *rtp_session,
 	switch_rtp_pvt_inject_dos_category_t category)
@@ -8528,6 +8564,99 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_inject_dos_tick_at(switch_rtp_t *
 	if (switch_rtp_inject_dos_due(rtp_session)) {
 		switch_rtp_inject_dos_maintain(rtp_session, now);
 	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_state(switch_rtp_t *rtp_session, switch_rtp_pvt_auto_adj_state_t *state)
+{
+	switch_rtp_inject_dos_packet_t *packet;
+	uint32_t i;
+
+	if (!rtp_session || !state) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	packet = &rtp_session->inject_dos.rtp;
+	memset(state, 0, sizeof(*state));
+	state->available = packet->auto_adj_sources ? SWITCH_TRUE : SWITCH_FALSE;
+	state->tracked = packet->auto_adj_sources_count;
+	state->capacity = RTP_AUTO_ADJ_SOURCES_MAX;
+	state->slots = RTP_AUTO_ADJ_SOURCE_SLOTS;
+	state->probes = RTP_AUTO_ADJ_SOURCE_PROBES;
+	state->expire_per_step = RTP_AUTO_ADJ_SOURCE_EXPIRE_PER_STEP;
+	state->untracked = packet->auto_adj_untracked;
+	state->age_limit = switch_rtp_inject_auto_adj_age_limit(packet->auto_adj_sources_count, (switch_time_t)rtp_session->ms_per_packet);
+
+	if (packet->auto_adj_sources) {
+		for (i = 0; i < RTP_AUTO_ADJ_SOURCE_SLOTS; i++) {
+			if (packet->auto_adj_sources->slots[i] == RTP_AUTO_ADJ_SLOT_TOMBSTONE) {
+				state->tombstones++;
+			}
+		}
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_auto_adj_check_at(switch_rtp_t *rtp_session, const char *host,
+	switch_time_t now, switch_bool_t *reject)
+{
+	if (!rtp_session || zstr(host) || !reject ||
+		rtp_session->inject_dos.packet_not_advertised_reject_thr < RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	*reject = switch_rtp_inject_auto_adj_check(rtp_session, &rtp_session->inject_dos.rtp, host, now);
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_source(switch_rtp_t *rtp_session, const char *host,
+	int *pppt, switch_time_t *last_seen)
+{
+	switch_rtp_inject_auto_adj_source_t *src;
+
+	if (!rtp_session || zstr(host)) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (!(src = switch_rtp_inject_auto_adj_find(&rtp_session->inject_dos.rtp, host, SWITCH_FALSE))) {
+		return SWITCH_STATUS_NOTFOUND;
+	}
+
+	if (pppt) {
+		*pppt = src->pppt;
+	}
+
+	if (last_seen) {
+		*last_seen = src->last_seen;
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_home_slot(switch_rtp_t *rtp_session, const char *host, uint32_t *slot)
+{
+	if (!rtp_session || zstr(host) || !slot || !rtp_session->inject_dos.rtp.auto_adj_sources) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	*slot = switch_rtp_inject_auto_adj_home(rtp_session->inject_dos.rtp.auto_adj_sources, host);
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_drop_auto_adj_table(switch_rtp_t *rtp_session)
+{
+	if (!rtp_session) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	rtp_session->inject_dos.rtp.auto_adj_sources = NULL;
+	rtp_session->inject_dos.rtp.lru_head = NULL;
+	rtp_session->inject_dos.rtp.lru_tail = NULL;
+	rtp_session->inject_dos.rtp.auto_adj_sources_count = 0;
 
 	return SWITCH_STATUS_SUCCESS;
 }
@@ -10152,7 +10281,7 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_create(switch_rtp_t **new_rtp_session
 
 			if (tmp >= RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN && tmp <= UINT16_MAX) {
 				rtp_session->inject_dos.packet_not_advertised_reject_thr = (uint16_t)tmp;
-				switch_core_hash_init(&rtp_session->inject_dos.rtp.auto_adj_sources);
+				rtp_session->inject_dos.rtp.auto_adj_sources = switch_rtp_inject_auto_adj_table_new(rtp_session->pool);
 			} else if (tmp) {
 				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_WARNING,
 					"Ignoring rtp_packet_not_advertised_reject_threshold. Value [%d] is out of range [%d, %d]; feature not enabled\n",
@@ -11214,7 +11343,8 @@ SWITCH_DECLARE(void) switch_rtp_destroy(switch_rtp_t **rtp_session)
 	switch_mutex_unlock((*rtp_session)->flag_mutex);
 
 	if ((*rtp_session)->inject_dos.rtp.auto_adj_sources) {
-		switch_core_hash_destroy(&(*rtp_session)->inject_dos.rtp.auto_adj_sources);
+		/* The table belongs to the session pool. */
+		(*rtp_session)->inject_dos.rtp.auto_adj_sources = NULL;
 		(*rtp_session)->inject_dos.rtp.lru_head = NULL;
 		(*rtp_session)->inject_dos.rtp.lru_tail = NULL;
 		(*rtp_session)->inject_dos.rtp.auto_adj_sources_count = 0;
@@ -12077,32 +12207,144 @@ static inline void switch_rtp_inject_auto_adj_lru_append_tail(switch_rtp_inject_
 	packet->lru_tail = src;
 }
 
-static int switch_rtp_inject_auto_adj_check(switch_rtp_t *rtp_session, switch_rtp_inject_dos_packet_t *packet, const char *src_host)
+static inline uint32_t switch_rtp_inject_auto_adj_home(const switch_rtp_inject_auto_adj_table_t *table, const char *key)
 {
-	switch_time_t now;
-	switch_rtp_inject_auto_adj_source_t *src = NULL;
-	int pppt = 0;
+	uint32_t h = 2166136261U ^ table->seed;
+	size_t i;
 
-	if (!packet->auto_adj_sources) {
-		return 0;
+	/* Only the part of the key an entry can hold, as compared below. */
+	for (i = 0; i < sizeof(((switch_rtp_inject_auto_adj_source_t *)0)->key) - 1 && key[i]; i++) {
+		h ^= (unsigned char)key[i];
+		h *= 16777619U;
 	}
 
-	/* Per-ptime windows need the time of each packet; this runs only for sources outside the
-	 * SDP address while the opt-in learning window is open. */
-	now = switch_micro_time_now();
+	h ^= h >> 16;
+	h *= 0x85ebca6bU;
+	h ^= h >> 13;
+	h *= 0xc2b2ae35U;
+	h ^= h >> 16;
 
-	src = switch_core_hash_find(packet->auto_adj_sources, src_host);
-	if (!src) {
-		switch_zmalloc(src, sizeof(*src));
-		switch_copy_string(src->key, src_host, sizeof(src->key));
-		if (switch_core_hash_insert_destructor(packet->auto_adj_sources, src->key, src, free) != SWITCH_STATUS_SUCCESS) {
-			free(src);
+	return h & (RTP_AUTO_ADJ_SOURCE_SLOTS - 1);
+}
 
-			return 0;
+static switch_rtp_inject_auto_adj_table_t *switch_rtp_inject_auto_adj_table_new(switch_memory_pool_t *pool)
+{
+	switch_rtp_inject_auto_adj_table_t *table = switch_core_alloc(pool, sizeof(*table));
+	int i;
+
+	if (!table) {
+		return NULL;
+	}
+
+	for (i = RTP_AUTO_ADJ_SOURCES_MAX - 1; i >= 0; i--) {
+		table->entries[i].lru_next = table->free_list;
+		table->free_list = &table->entries[i];
+	}
+
+	table->seed = ((uint32_t)switch_rand() << 16) ^ (uint32_t)switch_rand();
+
+	return table;
+}
+
+/* Finds a tracked source, or with insert set, starts tracking it. NULL when it is not tracked
+ * and, for an insert, when every entry is in use or its probe slots are all taken. */
+static switch_rtp_inject_auto_adj_source_t *switch_rtp_inject_auto_adj_find(switch_rtp_inject_dos_packet_t *packet,
+	const char *src_host, switch_bool_t insert)
+{
+	switch_rtp_inject_auto_adj_table_t *table = packet->auto_adj_sources;
+	switch_rtp_inject_auto_adj_source_t *src;
+	uint32_t home, i, slot;
+	int free_slot = -1;
+
+	if (!table) {
+		return NULL;
+	}
+
+	home = switch_rtp_inject_auto_adj_home(table, src_host);
+
+	for (i = 0; i < RTP_AUTO_ADJ_SOURCE_PROBES; i++) {
+		uint16_t value;
+
+		slot = (home + i) & (RTP_AUTO_ADJ_SOURCE_SLOTS - 1);
+		value = table->slots[slot];
+
+		if (value == RTP_AUTO_ADJ_SLOT_EMPTY) {
+			if (free_slot < 0) {
+				free_slot = (int)slot;
+			}
+			break;
 		}
-		switch_rtp_inject_auto_adj_lru_append_tail(packet, src);
-		packet->auto_adj_sources_count++;
-	} else if (src != packet->lru_tail) {
+
+		if (value == RTP_AUTO_ADJ_SLOT_TOMBSTONE) {
+			if (free_slot < 0) {
+				free_slot = (int)slot;
+			}
+			continue;
+		}
+
+		src = &table->entries[value - 1];
+		if (!strncmp(src->key, src_host, sizeof(src->key) - 1)) {
+			return src;
+		}
+	}
+
+	if (!insert || free_slot < 0 || !table->free_list) {
+		return NULL;
+	}
+
+	src = table->free_list;
+	table->free_list = src->lru_next;
+	memset(src, 0, sizeof(*src));
+	switch_copy_string(src->key, src_host, sizeof(src->key));
+	src->slot = (uint16_t)free_slot;
+	table->slots[free_slot] = (uint16_t)(src - table->entries) + 1;
+	switch_rtp_inject_auto_adj_lru_append_tail(packet, src);
+	packet->auto_adj_sources_count++;
+
+	return src;
+}
+
+static void switch_rtp_inject_auto_adj_remove(switch_rtp_inject_dos_packet_t *packet, switch_rtp_inject_auto_adj_source_t *src)
+{
+	switch_rtp_inject_auto_adj_table_t *table = packet->auto_adj_sources;
+	uint32_t slot = src->slot, i;
+
+	switch_rtp_inject_auto_adj_lru_unlink(packet, src);
+	table->slots[slot] = RTP_AUTO_ADJ_SLOT_TOMBSTONE;
+
+	/* A tombstone followed by an empty slot ends no live probe sequence, so it can be emptied,
+	 * and so can the tombstones before it; at most one probe span is walked. */
+	for (i = 0; i < RTP_AUTO_ADJ_SOURCE_PROBES; i++) {
+		uint32_t next = (slot + 1) & (RTP_AUTO_ADJ_SOURCE_SLOTS - 1);
+
+		if (table->slots[slot] != RTP_AUTO_ADJ_SLOT_TOMBSTONE || table->slots[next] != RTP_AUTO_ADJ_SLOT_EMPTY) {
+			break;
+		}
+
+		table->slots[slot] = RTP_AUTO_ADJ_SLOT_EMPTY;
+		slot = (slot - 1) & (RTP_AUTO_ADJ_SOURCE_SLOTS - 1);
+	}
+
+	src->lru_next = table->free_list;
+	table->free_list = src;
+	packet->auto_adj_sources_count--;
+}
+
+/* Counts a datagram from a source outside the SDP address while the opt-in learning window is
+ * open; TRUE when it is to be rejected. A source that cannot be tracked is rejected rather than
+ * admitted uncounted, and no tracked source is evicted to make room. */
+static switch_bool_t switch_rtp_inject_auto_adj_check(switch_rtp_t *rtp_session, switch_rtp_inject_dos_packet_t *packet,
+	const char *src_host, switch_time_t now)
+{
+	switch_rtp_inject_auto_adj_source_t *src = switch_rtp_inject_auto_adj_find(packet, src_host, SWITCH_TRUE);
+
+	if (!src) {
+		packet->auto_adj_untracked++;
+
+		return SWITCH_TRUE;
+	}
+
+	if (src != packet->lru_tail) {
 		switch_rtp_inject_auto_adj_lru_unlink(packet, src);
 		switch_rtp_inject_auto_adj_lru_append_tail(packet, src);
 	}
@@ -12131,23 +12373,14 @@ static int switch_rtp_inject_auto_adj_check(switch_rtp_t *rtp_session, switch_rt
 		src->pppt = src->count;
 	}
 
-	pppt = src->pppt;
-
-	return pppt;
+	return src->pppt >= rtp_session->inject_dos.packet_not_advertised_reject_thr ? SWITCH_TRUE : SWITCH_FALSE;
 }
 
-static void switch_rtp_inject_auto_adj_cleanup(switch_rtp_inject_dos_packet_t *packet, switch_time_t ptime_us, switch_time_t now)
+static switch_time_t switch_rtp_inject_auto_adj_age_limit(uint32_t count, switch_time_t ptime_us)
 {
-	switch_rtp_inject_auto_adj_source_t *src;
 	switch_time_t age_limit;
-	switch_time_t safe_min = 0;
-	uint32_t count;
+	switch_time_t safe_min;
 
-	if (!packet->auto_adj_sources || packet->auto_adj_sources_count == 0) {
-		return;
-	}
-
-	count = packet->auto_adj_sources_count;
 	if (count <= RTP_AUTO_ADJ_SOURCE_PRESSURE_LOW) {
 		age_limit = RTP_AUTO_ADJ_SOURCE_AGE_LIMIT_MAX_US;
 	} else if (count >= RTP_AUTO_ADJ_SOURCE_PRESSURE_HIGH) {
@@ -12164,16 +12397,29 @@ static void switch_rtp_inject_auto_adj_cleanup(switch_rtp_inject_dos_packet_t *p
 		age_limit = safe_min;
 	}
 
-	while ((src = packet->lru_head) != NULL && now - src->last_seen > age_limit) {
-		packet->lru_head = src->lru_next;
-		if (packet->lru_head) {
-			packet->lru_head->lru_prev = NULL;
-		} else {
-			packet->lru_tail = NULL;
+	return age_limit;
+}
+
+/* Removes up to RTP_AUTO_ADJ_SOURCE_EXPIRE_PER_STEP sources, oldest first. */
+static void switch_rtp_inject_auto_adj_cleanup(switch_rtp_inject_dos_packet_t *packet, switch_time_t ptime_us, switch_time_t now)
+{
+	switch_rtp_inject_auto_adj_source_t *src;
+	switch_time_t age_limit;
+	int expired;
+
+	if (!packet->auto_adj_sources || packet->auto_adj_sources_count == 0) {
+		return;
+	}
+
+	/* The age limit is taken from the occupancy at the start of the pass. */
+	age_limit = switch_rtp_inject_auto_adj_age_limit(packet->auto_adj_sources_count, ptime_us);
+
+	for (expired = 0; expired < RTP_AUTO_ADJ_SOURCE_EXPIRE_PER_STEP && (src = packet->lru_head) != NULL; expired++) {
+		if (now - src->last_seen <= age_limit) {
+			break;
 		}
 
-		switch_core_hash_delete(packet->auto_adj_sources, src->key);
-		packet->auto_adj_sources_count--;
+		switch_rtp_inject_auto_adj_remove(packet, src);
 	}
 }
 
@@ -12528,9 +12774,10 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 				/* being in auto-adjustment window, for packets from a source not advertised in SDP, track per-source packets-per-ptime and discard packets from sources exceeding the threshold */
 				if (rtp_session->inject_dos.packet_not_advertised_reject_thr >= RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN &&
 						!rtp_is_remote_address_advertised_host(rtp_session, rtp_session->from_host_str)) {
-					int src_pppt = switch_rtp_inject_auto_adj_check(rtp_session, &rtp_session->inject_dos.rtp, rtp_session->from_host_str);
+					/* Per-ptime windows need the time of each packet. */
+					switch_time_t learn_now = rtp_session->inject_dos.clock_pin ? rtp_session->inject_dos.clock_pin : switch_micro_time_now();
 
-					if (src_pppt >= rtp_session->inject_dos.packet_not_advertised_reject_thr) {
+					if (switch_rtp_inject_auto_adj_check(rtp_session, &rtp_session->inject_dos.rtp, rtp_session->from_host_str, learn_now)) {
 						goto inject_dos_reject;
 					}
 				}

@@ -42,6 +42,7 @@ static switch_pollfd_t *media_poll = NULL;
 static payload_map_t media_map, *media_maps = &media_map;
 static switch_port_t media_port;
 static int media_fd = -1, media_fork_fd = -1, media_foreign_fd = -1;
+static int media_learn_fd[2] = { -1, -1 };
 static srtp_t media_srtp_tx = NULL; /* test-side SRTP sender; freed by media_cleanup */
 
 static void media_cleanup(void)
@@ -61,6 +62,9 @@ static void media_cleanup(void)
 	if (media_fork_fd >= 0) close(media_fork_fd);
 	if (media_foreign_fd >= 0) close(media_foreign_fd);
 	media_fd = media_fork_fd = media_foreign_fd = -1;
+	if (media_learn_fd[0] >= 0) close(media_learn_fd[0]);
+	if (media_learn_fd[1] >= 0) close(media_learn_fd[1]);
+	media_learn_fd[0] = media_learn_fd[1] = -1;
 	media_poll = NULL;
 	if (media_pool) switch_core_destroy_memory_pool(&media_pool);
 	if (media_session) {
@@ -318,6 +322,90 @@ static switch_bool_t dos_open(switch_bool_t mux)
 	if (switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ)) return SWITCH_FALSE;
 	media_foreign_fd = make_udp_sink(&foreign_port);
 	return media_foreign_fd >= 0;
+}
+
+/* Learning-source tracking: a media session whose channel carries the opt-in threshold. */
+static switch_bool_t learn_open(const char *threshold)
+{
+	switch_call_cause_t cause;
+
+	if (switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) != SWITCH_STATUS_SUCCESS) {
+		return SWITCH_FALSE;
+	}
+	if (threshold) {
+		switch_channel_set_variable(switch_core_session_get_channel(media_session),
+			"rtp_packet_not_advertised_reject_threshold", threshold);
+	}
+	return dos_open(SWITCH_FALSE);
+}
+
+static const char *learn_host(char *buf, size_t len, uint32_t i)
+{
+	switch_snprintf(buf, len, "198.%u.%u.%u", 18 + ((i >> 16) & 1), (i >> 8) & 0xff, i & 0xff);
+	return buf;
+}
+
+static switch_rtp_pvt_auto_adj_state_t learn_state(void)
+{
+	switch_rtp_pvt_auto_adj_state_t state;
+
+	memset(&state, 0, sizeof(state));
+	switch_rtp_pvt_get_auto_adj_state(media_rtp, &state);
+	return state;
+}
+
+/* One learning-path datagram from host at now; 1 rejected, 0 admitted, -1 on error. */
+static int learn_check(const char *host, switch_time_t now)
+{
+	switch_bool_t reject = SWITCH_FALSE;
+
+	if (switch_rtp_pvt_auto_adj_check_at(media_rtp, host, now, &reject) != SWITCH_STATUS_SUCCESS) return -1;
+	return reject ? 1 : 0;
+}
+
+/* Tracks new sources at now until the table is full; returns how many distinct hosts that took,
+ * hosts numbered from first. */
+static uint32_t learn_fill(uint32_t first, switch_time_t now)
+{
+	char host[32];
+	uint32_t i;
+
+	for (i = first; i < first + 4096 && learn_state().tracked < learn_state().capacity; i++) {
+		if (learn_check(learn_host(host, sizeof(host), i), now) < 0) break;
+	}
+	return i - first;
+}
+
+static int make_udp_socket_at(const char *ip)
+{
+	struct sockaddr_in addr;
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+
+	if (fd < 0) return -1;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = inet_addr(ip);
+	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* Sends count RTP packets from fd and reads them; returns how many were rejected, or -1. */
+static int learn_send(int fd, int count, uint16_t *seq)
+{
+	switch_rtp_pvt_receive_result_t result;
+	uint8_t packet[172];
+	int i;
+
+	for (i = 0; i < count; i++) {
+		media_fork_packet(packet, (*seq)++);
+		if (!send_udp_packet(fd, media_port, packet, sizeof(packet))) return -1;
+	}
+	if (!media_ready() || switch_rtp_pvt_receive_once(media_rtp, 200, &result) != SWITCH_STATUS_SUCCESS) return -1;
+	return (int)result.rejected;
 }
 
 static const uint8_t dos_unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
@@ -2991,6 +3079,305 @@ FST_TEARDOWN_END()
 		fst_check(dos_send_foreign(dos_stun, sizeof(dos_stun), 1) == 0);
 		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_STUN);
 		fst_check(state.count == 1 && state.pps == 1);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_sources_allocated_at_creation_when_enabled)
+	{
+		/* The table exists only when the opt-in threshold is valid at creation; with it off the
+		 * learning check is not reachable. */
+		switch_rtp_pvt_auto_adj_state_t state;
+		switch_bool_t reject;
+
+		fst_requires(learn_open(NULL));
+		state = learn_state();
+		fst_check(!state.available && state.tracked == 0);
+		fst_check(switch_rtp_pvt_auto_adj_check_at(media_rtp, "198.18.0.1", 1000000, &reject) == SWITCH_STATUS_FALSE);
+		media_cleanup();
+
+		fst_requires(learn_open("4"));
+		fst_check(!learn_state().available);
+		media_cleanup();
+
+		fst_requires(learn_open("5"));
+		state = learn_state();
+		fst_check(state.available && state.tracked == 0 && state.untracked == 0 && state.tombstones == 0);
+		fst_check(state.capacity == 256 && state.slots == 1024 && state.probes == 8 && state.expire_per_step == 8);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_sources_full_table_rejects_new_and_keeps_counters)
+	{
+		/* At capacity a new source is rejected and counted as untracked; no tracked source is
+		 * evicted, and tracked sources keep counting against the threshold. */
+		const switch_time_t t0 = 1000000000;
+		switch_rtp_pvt_auto_adj_state_t state;
+		uint32_t used;
+		char host[32], first[32];
+		int pppt = 0, i;
+
+		fst_requires(learn_open("5"));
+		used = learn_fill(0, t0);
+		state = learn_state();
+		fst_check(state.tracked == state.capacity);
+		/* Probe exhaustion below capacity is rare at this load. */
+		fst_check(used - state.capacity == state.untracked && state.untracked < 8);
+
+		fst_check(learn_check(learn_host(host, sizeof(host), 100000), t0) == 1);
+		state = learn_state();
+		fst_check(state.tracked == state.capacity && state.untracked == used - state.capacity + 1);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, host, NULL, NULL) == SWITCH_STATUS_NOTFOUND);
+
+		/* The first host tracked is still there and still counted: rejected from the fifth packet
+		 * in one ptime, as before. */
+		for (i = 0; i < (int)used; i++) {
+			if (switch_rtp_pvt_get_auto_adj_source(media_rtp, learn_host(first, sizeof(first), i), NULL, NULL) == SWITCH_STATUS_SUCCESS) break;
+		}
+		fst_requires(i < (int)used);
+		fst_check(learn_check(first, t0) == 0);
+		fst_check(learn_check(first, t0) == 0);
+		fst_check(learn_check(first, t0) == 0);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, first, &pppt, NULL) == SWITCH_STATUS_SUCCESS && pppt == 4);
+		fst_check(learn_check(first, t0) == 1);
+		fst_check(learn_state().tracked == learn_state().capacity);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_sources_probe_limit_and_collisions)
+	{
+		/* Sources sharing a home slot fill its probe span; one more is rejected while the table
+		 * still has room. Expiring one in the middle leaves the later ones reachable with their
+		 * counters, and its slot is reused. */
+		const switch_time_t t0 = 1000000000;
+		char hosts[9][32];
+		uint32_t home = 0, slot, i;
+		int found = 0, pppt[9], after;
+		switch_rtp_pvt_auto_adj_state_t state;
+
+		fst_requires(learn_open("5"));
+		fst_requires(switch_rtp_pvt_get_auto_adj_home_slot(media_rtp, learn_host(hosts[0], sizeof(hosts[0]), 0), &home) == SWITCH_STATUS_SUCCESS);
+		found = 1;
+		for (i = 1; i < 1 << 17 && found < 9; i++) {
+			learn_host(hosts[found], sizeof(hosts[found]), i);
+			if (switch_rtp_pvt_get_auto_adj_home_slot(media_rtp, hosts[found], &slot) == SWITCH_STATUS_SUCCESS && slot == home) found++;
+		}
+		fst_requires(found == 9);
+
+		for (i = 0; i < 8; i++) {
+			fst_check(learn_check(hosts[i], t0) == 0);
+			fst_check(learn_check(hosts[i], t0) == 0);
+		}
+		fst_check(learn_state().tracked == 8);
+		fst_check(learn_check(hosts[8], t0) == 1);
+		state = learn_state();
+		fst_check(state.tracked == 8 && state.untracked == 1);
+
+		/* Refresh all but the fourth, then expire it alone. */
+		for (i = 0; i < 8; i++) {
+			if (i != 3) fst_check(learn_check(hosts[i], t0 + 4000000) == 0);
+			pppt[i] = -1;
+			switch_rtp_pvt_get_auto_adj_source(media_rtp, hosts[i], &pppt[i], NULL);
+		}
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 5000001) == SWITCH_STATUS_SUCCESS);
+		state = learn_state();
+		fst_check(state.tracked == 7 && state.tombstones == 1);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, hosts[3], NULL, NULL) == SWITCH_STATUS_NOTFOUND);
+		for (i = 4; i < 8; i++) {
+			after = -1;
+			fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, hosts[i], &after, NULL) == SWITCH_STATUS_SUCCESS);
+			fst_check(after == pppt[i]);
+		}
+
+		fst_check(learn_check(hosts[8], t0 + 5000001) == 0);
+		state = learn_state();
+		fst_check(state.tracked == 8 && state.tombstones == 0 && state.untracked == 1);
+
+		/* Everything expires; the span is left with no tombstones. */
+		for (i = 0; i < 4; i++) {
+			fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 20000000) == SWITCH_STATUS_SUCCESS);
+		}
+		state = learn_state();
+		fst_check(state.tracked == 0 && state.tombstones == 0);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_sources_probe_wraps_at_the_last_slot)
+	{
+		/* Sources homed on the last slot continue from slot 0: a removed entry at the end leaves
+		 * the wrapped ones reachable, its slot is reused, and full expiry leaves no tombstones. */
+		const switch_time_t t0 = 1000000000;
+		char hosts[9][32];
+		uint32_t last, slot, i;
+		int found = 0, pppt[9], after;
+		switch_rtp_pvt_auto_adj_state_t state;
+
+		fst_requires(learn_open("5"));
+		last = learn_state().slots - 1;
+		for (i = 0; i < 1 << 17 && found < 9; i++) {
+			learn_host(hosts[found], sizeof(hosts[found]), i);
+			if (switch_rtp_pvt_get_auto_adj_home_slot(media_rtp, hosts[found], &slot) == SWITCH_STATUS_SUCCESS && slot == last) found++;
+		}
+		fst_requires(found == 9);
+
+		for (i = 0; i < 8; i++) {
+			fst_check(learn_check(hosts[i], t0) == 0);
+			fst_check(learn_check(hosts[i], t0) == 0);
+		}
+		fst_check(learn_check(hosts[8], t0) == 1);
+		state = learn_state();
+		fst_check(state.tracked == 8 && state.untracked == 1);
+
+		/* The first one sits on the last slot; expire it alone. */
+		for (i = 1; i < 8; i++) {
+			fst_check(learn_check(hosts[i], t0 + 4000000) == 0);
+			pppt[i] = -1;
+			switch_rtp_pvt_get_auto_adj_source(media_rtp, hosts[i], &pppt[i], NULL);
+		}
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 5000001) == SWITCH_STATUS_SUCCESS);
+		state = learn_state();
+		fst_check(state.tracked == 7 && state.tombstones == 1);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, hosts[0], NULL, NULL) == SWITCH_STATUS_NOTFOUND);
+		for (i = 1; i < 8; i++) {
+			after = -1;
+			fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, hosts[i], &after, NULL) == SWITCH_STATUS_SUCCESS);
+			fst_check(after == pppt[i]);
+		}
+
+		fst_check(learn_check(hosts[8], t0 + 5000001) == 0);
+		state = learn_state();
+		fst_check(state.tracked == 8 && state.tombstones == 0 && state.untracked == 1);
+
+		for (i = 0; i < 2; i++) {
+			fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 20000000) == SWITCH_STATUS_SUCCESS);
+		}
+		state = learn_state();
+		fst_check(state.tracked == 0 && state.tombstones == 0);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_sources_expiry_is_bounded_per_step)
+	{
+		/* Expiry removes at most eight sources per maintenance pass, oldest first, with an age
+		 * limit set by occupancy at the start of the pass: half a second when full, five seconds
+		 * at a sixteenth of capacity or less. Maintenance stops once nothing is tracked. */
+		const switch_time_t t0 = 1000000000;
+		switch_rtp_pvt_auto_adj_state_t state;
+		switch_rtp_pvt_inject_dos_state_t dos;
+		char host[32], fresh[32];
+		uint32_t runs;
+		int i;
+
+		fst_requires(learn_open("5"));
+		learn_fill(0, t0);
+		state = learn_state();
+		fst_requires(state.tracked == state.capacity);
+		fst_check(state.age_limit == 500000);
+
+		/* A source seen later outlives the others. */
+		learn_host(fresh, sizeof(fresh), 0);
+		for (i = 0; switch_rtp_pvt_get_auto_adj_source(media_rtp, fresh, NULL, NULL) != SWITCH_STATUS_SUCCESS; i++) {
+			learn_host(fresh, sizeof(fresh), (uint32_t)i + 1);
+		}
+		fst_check(learn_check(fresh, t0 + 400000) == 0);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, fresh, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 500000) == SWITCH_STATUS_SUCCESS);
+		fst_check(learn_state().tracked == state.capacity);
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 500001) == SWITCH_STATUS_SUCCESS);
+		fst_check(learn_state().tracked == state.capacity - 8);
+		/* At 248 tracked the limit is longer, so the same age no longer expires. */
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 500001) == SWITCH_STATUS_SUCCESS);
+		fst_check(learn_state().tracked == state.capacity - 8);
+
+		/* Past every age limit, eight per pass until only the refreshed source is left. */
+		fst_check(learn_check(fresh, t0 + 3000000) == 0);
+		for (i = 0; i < 40 && learn_state().tracked > 1; i++) {
+			uint32_t before = learn_state().tracked;
+
+			fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 5500000) == SWITCH_STATUS_SUCCESS);
+			fst_check(before - learn_state().tracked == (before - 1 < 8 ? before - 1 : 8));
+		}
+		state = learn_state();
+		fst_check(i == 31 && state.tracked == 1 && state.age_limit == 5000000);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, fresh, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 3000000 + 5000000) == SWITCH_STATUS_SUCCESS);
+		fst_check(learn_state().tracked == 1);
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 3000000 + 5000001) == SWITCH_STATUS_SUCCESS);
+		state = learn_state();
+		fst_check(state.tracked == 0);
+
+		dos = dos_state(SWITCH_RTP_PVT_INJECT_DOS_RTP);
+		runs = dos.maintenance_runs;
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 9000000) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_state(SWITCH_RTP_PVT_INJECT_DOS_RTP).maintenance_runs == runs);
+		fst_check(learn_check(learn_host(host, sizeof(host), 99999), t0 + 9000000) == 0);
+		fst_check(learn_state().tracked == 1);
+
+		/* Tombstones a full table leaves behind are reused: it fills to capacity again. */
+		fst_check(learn_fill(110000, t0 + 9000000) > 0);
+		state = learn_state();
+		fst_check(state.tracked == state.capacity);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_sources_churn_reuses_storage)
+	{
+		/* Thousands of short-lived sources go through the same fixed storage: every one is
+		 * tracked, and expiry leaves no tombstones behind. */
+		const switch_time_t t0 = 1000000000;
+		switch_rtp_pvt_auto_adj_state_t state;
+		char host[32];
+		int i, admitted = 0;
+
+		fst_requires(learn_open("5"));
+		for (i = 0; i < 5000; i++) {
+			switch_time_t now = t0 + (switch_time_t)i * 6000000;
+
+			if (learn_check(learn_host(host, sizeof(host), (uint32_t)i), now) == 0) admitted++;
+			switch_rtp_pvt_inject_dos_tick_at(media_rtp, now + 5000001);
+		}
+		state = learn_state();
+		fst_check(admitted == 5000);
+		fst_check(state.tracked == 0 && state.untracked == 0 && state.tombstones == 0);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_sources_receive_path)
+	{
+		/* Real datagrams while learning: a non-advertised source is rejected from the fifth packet
+		 * in one ptime; the advertised address is never tracked; with the table unavailable a
+		 * non-advertised source is rejected rather than admitted uncounted. */
+		switch_rtp_pvt_auto_adj_state_t state;
+		uint16_t seq = 1;
+		int pppt = 0;
+
+		fst_requires(learn_open("5"));
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ);
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, 1000000000) == SWITCH_STATUS_SUCCESS);
+		media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+		media_learn_fd[1] = make_udp_socket_at("127.0.0.3");
+		fst_requires(media_learn_fd[0] >= 0 && media_learn_fd[1] >= 0);
+
+		fst_check(learn_send(media_learn_fd[0], 6, &seq) == 2);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, "127.0.0.2", &pppt, NULL) == SWITCH_STATUS_SUCCESS && pppt == 6);
+
+		fst_check(learn_send(media_foreign_fd, 10, &seq) == 0);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, "127.0.0.1", NULL, NULL) == SWITCH_STATUS_NOTFOUND);
+		fst_check(learn_state().tracked == 1);
+
+		fst_requires(switch_rtp_pvt_drop_auto_adj_table(media_rtp) == SWITCH_STATUS_SUCCESS);
+		fst_check(learn_send(media_learn_fd[1], 1, &seq) == 1);
+		state = learn_state();
+		fst_check(!state.available && state.untracked == 1);
+
 		media_cleanup();
 	}
 	FST_TEST_END()
