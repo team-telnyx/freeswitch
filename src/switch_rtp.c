@@ -14998,9 +14998,14 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 
 		remote_addr_advertised = SWITCH_FALSE;
 
-		if (rtp_session->autoadj_wait_for_advertised_interval && switch_rtp_test_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ) &&
+		if (bytes >= 5 && rtp_session->autoadj_wait_for_advertised_interval && switch_rtp_test_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ) &&
 				!using_ice(rtp_session) && !(rtp_session->rtp_bugs & RTP_BUG_ACCEPT_ANY_PACKETS)) {
-			remote_addr_advertised = rtp_is_remote_address_advertised_host(rtp_session, rtp_session->from_host_str);
+			/* Decide from the source the adjustment below moves to. from_host_str is written only for
+			 * RTP on the learning path, so it can name an earlier datagram (UDPTL never writes it). */
+			char from_host[64];
+
+			remote_addr_advertised = rtp_is_remote_address_advertised_host(rtp_session,
+				switch_get_addr(from_host, sizeof(from_host), rtp_session->rtp_from_addr));
 		}
 
 		if (bytes >= 5 && rtp_session->flags[SWITCH_RTP_FLAG_AUTOADJ] && switch_sockaddr_get_port(rtp_session->rtp_from_addr)) {

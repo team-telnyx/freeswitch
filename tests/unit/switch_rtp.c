@@ -418,6 +418,79 @@ static int learn_send(int fd, int count, uint16_t *seq)
 	return (int)result.rejected;
 }
 
+/* Adjustment order: one datagram from fd, then blocking reads through rtp_common_read until the
+ * socket is empty (a read can return comfort noise before it reads the socket). Fails when the
+ * datagram was not sent, never arrived, no read ran or a read failed. */
+static switch_bool_t adj_send_read(int fd, const uint8_t *datagram, size_t len)
+{
+	switch_frame_t frame;
+	int ready = 0, i;
+
+	if (!send_udp_packet(fd, media_port, datagram, len)) return SWITCH_FALSE;
+	if (!media_ready()) return SWITCH_FALSE;
+	for (i = 0; i < 8 && switch_poll(media_poll, 1, &ready, 0) == SWITCH_STATUS_SUCCESS; i++) {
+		switch_status_t status = media_read(&frame, SWITCH_IO_FLAG_NONE);
+
+		/* Audio, comfort noise, proxy and UDPTL frames read as success; a break is the break test. */
+		if (status != SWITCH_STATUS_SUCCESS && status != SWITCH_STATUS_BREAK) return SWITCH_FALSE;
+	}
+	return i > 0 && i < 8 ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+/* An RTP packet for the adjustment tests; mark sets the marker bit, pt the payload type.
+ * Timestamps advance two frames per packet, so none matches comfort noise a read generated
+ * (the read drops a packet whose timestamp it already filled). */
+static void adj_rtp_packet(uint8_t *packet, uint16_t *seq, switch_payload_t pt, switch_bool_t mark)
+{
+	uint32_t ts = htonl(16000 + (uint32_t)*seq * 320);
+
+	media_fork_packet(packet, (*seq)++);
+	memcpy(packet + 4, &ts, sizeof(ts));
+	packet[1] = (uint8_t)((mark ? 0x80 : 0) | (pt & 0x7f));
+}
+
+/* Sends count RTP packets from fd, one datagram and its reads at a time; false if any failed. */
+static switch_bool_t adj_send_rtp(int fd, int count, uint16_t *seq, switch_payload_t pt, switch_bool_t mark)
+{
+	uint8_t packet[172];
+	int i;
+
+	for (i = 0; i < count; i++) {
+		adj_rtp_packet(packet, seq, pt, mark);
+		if (!adj_send_read(fd, packet, sizeof(packet))) return SWITCH_FALSE;
+	}
+	return SWITCH_TRUE;
+}
+
+/* The first reads of a session return comfort noise; read a few packets from the remote first,
+ * so each later datagram goes through the learning step on its own read. */
+static switch_bool_t adj_open_window(uint16_t *seq)
+{
+	if (!adj_send_rtp(media_fd, 3, seq, 0, SWITCH_FALSE)) return SWITCH_FALSE;
+	switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ);
+	return SWITCH_TRUE;
+}
+
+/* Sends count UDPTL-sized datagrams (not RTP: version 0) from fd, one at a time. */
+static switch_bool_t adj_send_udptl(int fd, int count)
+{
+	uint8_t udptl[40];
+	int i;
+
+	memset(udptl, 0, sizeof(udptl));
+	udptl[0] = 0x06;
+	for (i = 0; i < count; i++) {
+		udptl[1] = (uint8_t)i;
+		if (!adj_send_read(fd, udptl, sizeof(udptl))) return SWITCH_FALSE;
+	}
+	return SWITCH_TRUE;
+}
+
+static switch_bool_t adj_target_is(const char *host)
+{
+	return !strcmp(switch_rtp_get_eff_remote_host(media_rtp), host) ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
 static const uint8_t dos_unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
 static const uint8_t dos_rtcp[] = { 0x81, 201, 0, 7, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0,
 	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
@@ -3519,6 +3592,190 @@ FST_TEARDOWN_END()
 		fst_requires(switch_rtp_change_interval(media_rtp, 2000000, 16000) == SWITCH_STATUS_SUCCESS);
 		state = learn_state();
 		fst_check(state.ptime_us == 2000000 && state.age_limit == 8000000);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_adjust_order_legacy_modes)
+	{
+		/* Both opt-ins off (no channel, so the default count of 10): the legacy count still decides. The tenth datagram from a new
+		 * source moves the target and closes the window, the ninth does not, in each read mode
+		 * the learning step now runs before: comfort noise, marker bits (whose read-buffer
+		 * flush runs after learning), marker bits on a BUNDLE session, proxy media and text. */
+		enum { PLAIN, CN, MARKER, BUNDLE_MARKER, PROXY, TEXT, MODES };
+		uint16_t seq = 1;
+		int mode;
+
+		for (mode = 0; mode < MODES; mode++) {
+			fst_requires(dos_open(SWITCH_FALSE));
+			if (mode == PROXY) switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_PROXY_MEDIA);
+			if (mode == TEXT) switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_TEXT);
+			if (mode == BUNDLE_MARKER) switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_BUNDLE_ACCEPT_ANY_PT);
+			fst_requires(adj_open_window(&seq));
+			media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+			fst_requires(media_learn_fd[0] >= 0);
+
+			fst_requires(adj_send_rtp(media_learn_fd[0], 9, &seq, mode == CN ? 13 : 0, mode == MARKER || mode == BUNDLE_MARKER));
+			fst_check(adj_target_is("127.0.0.1"));
+			fst_check(switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+			fst_requires(adj_send_rtp(media_learn_fd[0], 1, &seq, mode == CN ? 13 : 0, mode == MARKER || mode == BUNDLE_MARKER));
+			fst_check(adj_target_is("127.0.0.2"));
+			fst_check(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+			media_cleanup();
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_adjust_order_flush_short_and_break)
+	{
+		/* Learning runs on the datagram just read, before a pending flush drains the socket:
+		 * the datagram read when the flush runs counts (an intentional change from the order
+		 * before, where the flush ran first and the datagram did not count). Datagrams shorter
+		 * than 5 bytes and muxed RTCP never count; after a break the tenth still moves the target. A short
+		 * datagram makes a blocking read wait for the next one, so a full packet is always
+		 * queued behind it. On audio a datagram under 12 bytes ends the read before learning. */
+		const uint8_t short_rtp[] = { 0x80, 0, 0, 1 };
+		uint8_t packet[172];
+		uint16_t seq = 1;
+		switch_frame_t frame;
+
+		fst_requires(dos_open(SWITCH_FALSE));
+		fst_requires(adj_open_window(&seq));
+		media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+		fst_requires(media_learn_fd[0] >= 0);
+
+		fst_requires(adj_send_rtp(media_learn_fd[0], 8, &seq, 0, SWITCH_FALSE));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, short_rtp, sizeof(short_rtp)));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, short_rtp, sizeof(short_rtp)));
+		adj_rtp_packet(packet, &seq, 0, SWITCH_FALSE);
+		fst_requires(adj_send_read(media_learn_fd[0], packet, sizeof(packet)));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_check(switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+
+		switch_rtp_flush(media_rtp);
+		fst_requires(adj_send_rtp(media_learn_fd[0], 1, &seq, 0, SWITCH_FALSE));
+		fst_check(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_FLUSH));
+		fst_check(adj_target_is("127.0.0.2"));
+		media_cleanup();
+
+		/* The same on proxy media, where the size check that ends an audio read does not apply:
+		 * eight full, two short and the ninth full leave the target. */
+		fst_requires(dos_open(SWITCH_FALSE));
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_PROXY_MEDIA);
+		fst_requires(adj_open_window(&seq));
+		media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+		fst_requires(media_learn_fd[0] >= 0);
+		fst_requires(adj_send_rtp(media_learn_fd[0], 8, &seq, 0, SWITCH_FALSE));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, short_rtp, sizeof(short_rtp)));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, short_rtp, sizeof(short_rtp)));
+		adj_rtp_packet(packet, &seq, 0, SWITCH_FALSE);
+		fst_requires(adj_send_read(media_learn_fd[0], packet, sizeof(packet)));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_requires(adj_send_rtp(media_learn_fd[0], 1, &seq, 0, SWITCH_FALSE));
+		fst_check(adj_target_is("127.0.0.2"));
+		media_cleanup();
+
+		/* The same on UDPTL, which takes any datagram: eight, two short and the ninth leave the
+		 * target, the tenth moves it. */
+		fst_requires(dos_open(SWITCH_FALSE));
+		fst_requires(adj_open_window(&seq));
+		fst_requires(switch_rtp_udptl_mode(media_rtp) == SWITCH_STATUS_SUCCESS);
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ);
+		media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+		fst_requires(media_learn_fd[0] >= 0);
+		fst_requires(adj_send_udptl(media_learn_fd[0], 8));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, short_rtp, sizeof(short_rtp)));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, short_rtp, sizeof(short_rtp)));
+		fst_requires(adj_send_udptl(media_learn_fd[0], 1));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_requires(adj_send_udptl(media_learn_fd[0], 1));
+		fst_check(adj_target_is("127.0.0.2"));
+		media_cleanup();
+
+		/* Muxed RTCP from the new source is handled before the learning step and never counts:
+		 * eight RTP, two RTCP and the ninth RTP leave the target; the tenth RTP moves it. */
+		fst_requires(learn_open(NULL));
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_RTCP_MUX);
+		fst_requires(switch_rtp_activate_rtcp(media_rtp, -1, media_port, SWITCH_TRUE) == SWITCH_STATUS_SUCCESS);
+		fst_requires(adj_open_window(&seq));
+		media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+		fst_requires(media_learn_fd[0] >= 0);
+		fst_requires(adj_send_rtp(media_learn_fd[0], 8, &seq, 0, SWITCH_FALSE));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, dos_rtcp, sizeof(dos_rtcp)));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, dos_rtcp, sizeof(dos_rtcp)));
+		adj_rtp_packet(packet, &seq, 0, SWITCH_FALSE);
+		fst_requires(adj_send_read(media_learn_fd[0], packet, sizeof(packet)));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_requires(adj_send_rtp(media_learn_fd[0], 1, &seq, 0, SWITCH_FALSE));
+		fst_check(adj_target_is("127.0.0.2"));
+		media_cleanup();
+
+		/* Break: nine counted, then the break's wake-up datagram and the tenth packet. */
+		fst_requires(dos_open(SWITCH_FALSE));
+		fst_requires(adj_open_window(&seq));
+		media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+		fst_requires(media_learn_fd[0] >= 0);
+		fst_requires(adj_send_rtp(media_learn_fd[0], 9, &seq, 0, SWITCH_FALSE));
+		fst_check(adj_target_is("127.0.0.1"));
+		switch_rtp_break(media_rtp);
+		adj_rtp_packet(packet, &seq, 0, SWITCH_FALSE);
+		fst_requires(adj_send_read(media_learn_fd[0], packet, sizeof(packet)));
+		if (!adj_target_is("127.0.0.2")) media_read(&frame, SWITCH_IO_FLAG_NOBLOCK);
+		fst_check(adj_target_is("127.0.0.2"));
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_adjust_wait_for_advertised_follows_the_datagram)
+	{
+		/* With the wait on, whether a datagram comes from the advertised address is decided
+		 * from the source the learning step moves to. A new source moves the target only at the
+		 * count and keeps the window open; the advertised address from a new port moves it back
+		 * at once and closes the window. */
+		uint16_t seq = 1;
+		switch_port_t port;
+		int fd;
+
+		fst_requires(learn_open(NULL));
+		fst_requires(learn_reconfigure("rtp_auto_adjustment_wait_for_advertised_ms", "5000", SWITCH_FALSE));
+		fst_requires(adj_open_window(&seq));
+		media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+		media_learn_fd[1] = make_udp_sink(&port);
+		fst_requires(media_learn_fd[0] >= 0 && media_learn_fd[1] >= 0);
+
+		fst_requires(adj_send_rtp(media_learn_fd[0], 9, &seq, 0, SWITCH_FALSE));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_requires(adj_send_rtp(media_learn_fd[0], 1, &seq, 0, SWITCH_FALSE));
+		fst_check(adj_target_is("127.0.0.2"));
+		fst_check(switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+
+		fst_requires(adj_send_rtp(media_learn_fd[1], 1, &seq, 0, SWITCH_FALSE));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_check_int_equals(switch_rtp_get_eff_remote_port(media_rtp), port);
+		fst_check(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+		media_cleanup();
+
+		/* Fax: after a switch to UDPTL the window reopens, as a T.38 re-INVITE does. The
+		 * advertised address sent the last RTP datagram; a single UDPTL datagram from a new
+		 * source is still one count, not an advertised-address match. */
+		fst_requires(learn_open(NULL));
+		fst_requires(learn_reconfigure("rtp_auto_adjustment_wait_for_advertised_ms", "5000", SWITCH_FALSE));
+		fst_requires(adj_open_window(&seq));
+		fst_requires(adj_send_rtp(media_fd, 1, &seq, 0, SWITCH_FALSE));
+		fst_check(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+		fst_requires(switch_rtp_udptl_mode(media_rtp) == SWITCH_STATUS_SUCCESS);
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ);
+		fd = make_udp_socket_at("127.0.0.2");
+		media_learn_fd[0] = fd;
+		fst_requires(fd >= 0);
+		fst_requires(adj_send_udptl(fd, 1));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_check(switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+		/* The datagrams are counted: the tenth from the same source moves the target. */
+		fst_requires(adj_send_udptl(fd, 8));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_requires(adj_send_udptl(fd, 1));
+		fst_check(adj_target_is("127.0.0.2"));
 		media_cleanup();
 	}
 	FST_TEST_END()
