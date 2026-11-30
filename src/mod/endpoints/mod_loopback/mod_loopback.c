@@ -1318,6 +1318,9 @@ struct null_private_object {
 	uint8_t encoded_buf[SWITCH_RECOMMENDED_BUFFER_SIZE];
 	/* null_dtx_period: one frame, then period - 1 CNG frames */
 	uint32_t dtx_period;
+	/* null_dtx_payload: hex payload sent as that one frame (e.g. a codec's silence descriptor) instead of encoded noise */
+	uint8_t dtx_payload[SWITCH_RECOMMENDED_BUFFER_SIZE];
+	uint32_t dtx_payload_len;
 	uint32_t read_count;
 	/* null_count_frames: publish null_read_count / null_write_count (writes exclude CNG) */
 	int count_frames;
@@ -1720,6 +1723,10 @@ static switch_status_t null_channel_read_frame(switch_core_session_t *session, s
 		if (tech_pvt->dtx_period > 1 && (tech_pvt->read_count++ % tech_pvt->dtx_period) != 0) {
 			tech_pvt->read_frame.datalen = 0;
 			tech_pvt->read_frame.flags = SFF_CNG;
+		} else if (tech_pvt->dtx_payload_len) {
+			memcpy(tech_pvt->encoded_buf, tech_pvt->dtx_payload, tech_pvt->dtx_payload_len);
+			tech_pvt->read_frame.data = tech_pvt->encoded_buf;
+			tech_pvt->read_frame.datalen = tech_pvt->dtx_payload_len;
 		} else if (tech_pvt->read_codec.implementation->encoded_bytes_per_packet != tech_pvt->read_codec.implementation->decoded_bytes_per_packet) {
 			uint32_t encoded_len = sizeof(tech_pvt->encoded_buf);
 			uint32_t encoded_rate = tech_pvt->read_codec.implementation->actual_samples_per_second;
@@ -1900,6 +1907,7 @@ static switch_call_cause_t null_channel_outgoing_channel(switch_core_session_t *
 			const char *video_codec = switch_event_get_header(var_event, "null_video_codec");
 			const char *codec = switch_event_get_header(var_event, "null_codec");
 			const char *dtx_period = switch_event_get_header(var_event, "null_dtx_period");
+			const char *dtx_payload = switch_event_get_header(var_event, "null_dtx_payload");
 			int rate = 0;
 
 			if (codec) {
@@ -1907,6 +1915,15 @@ static switch_call_cause_t null_channel_outgoing_channel(switch_core_session_t *
 			}
 			if (dtx_period && atoi(dtx_period) > 1) {
 				tech_pvt->dtx_period = (uint32_t) atoi(dtx_period);
+			}
+			if (!zstr(dtx_payload)) {
+				const char *p;
+
+				for (p = dtx_payload; p[0] && p[1] && tech_pvt->dtx_payload_len < sizeof(tech_pvt->dtx_payload); p += 2) {
+					char byte[3] = { p[0], p[1], 0 };
+
+					tech_pvt->dtx_payload[tech_pvt->dtx_payload_len++] = (uint8_t) strtoul(byte, NULL, 16);
+				}
 			}
 			tech_pvt->count_frames = switch_true(switch_event_get_header(var_event, "null_count_frames"));
 

@@ -11,6 +11,11 @@
 #define DTX_PERIOD 8
 #define MEASURE_MS 1000
 
+/* silence descriptors (SID_UPDATE), bandwidth efficient as the null legs decode, sent by leg A as its one frame per
+ * period */
+#define AMRWB_SID_BE "f4f8f7cf780080"
+#define AMR_SID_BE "f4448d159e2400"
+
 static uint32_t frame_count(switch_core_session_t *session, const char *var)
 {
 	const char *count = switch_channel_get_variable(switch_core_session_get_channel(session), var);
@@ -34,6 +39,36 @@ static switch_bool_t record_audio_bug(switch_media_bug_t *bug, void *user_data, 
 		frame.buflen = sizeof(data);
 		while (switch_core_media_bug_read(bug, &frame, SWITCH_FALSE) == SWITCH_STATUS_SUCCESS && frame.datalen) {
 			frame.datalen = 0;
+		}
+	}
+
+	return SWITCH_TRUE;
+}
+
+static switch_atomic_t audible_frames, silent_frames;
+
+#define LEVEL_BUG_FLAGS (SMBF_WRITE_STREAM | SMBF_READ_PING)
+
+/* media bug that only reads the audio written to its leg, like a recording, and sorts it into audible and silent
+ * frames: comfort noise versus digital silence */
+static switch_bool_t level_audio_bug(switch_media_bug_t *bug, void *user_data, switch_abc_type_t type)
+{
+	uint8_t data[SWITCH_RECOMMENDED_BUFFER_SIZE];
+	switch_frame_t frame = { 0 };
+
+	if (type == SWITCH_ABC_TYPE_READ_PING) {
+		frame.data = data;
+		frame.buflen = sizeof(data);
+		/* one frame per ping: with the write stream alone the read pads, a loop would not end */
+		if (switch_core_media_bug_read(bug, &frame, SWITCH_FALSE) == SWITCH_STATUS_SUCCESS && frame.datalen) {
+			const int16_t *pcm = (const int16_t *) frame.data;
+			double sum = 0;
+			uint32_t i, n = frame.datalen / sizeof(int16_t);
+
+			for (i = 0; i < n; i++) {
+				sum += (double) pcm[i] * pcm[i];
+			}
+			switch_atomic_inc(n && sum / n >= 16 ? &audible_frames : &silent_frames);
 		}
 	}
 
@@ -88,6 +123,9 @@ static switch_bool_t ended_replace_bug(switch_media_bug_t *bug, void *user_data,
 /* set by a test to use another callback for its bugs */
 static switch_media_bug_callback_t bug_callback_override;
 
+/* set by a test to use another callback for leg B's bug only */
+static switch_media_bug_callback_t bug_b_callback_override;
+
 /* set by a test: flags added to leg B's bug after it is linked */
 static uint32_t bug_b_set_flags;
 
@@ -137,7 +175,8 @@ static switch_bool_t measure_bridge_cng(const char *codec_vars_a, const char *co
 		}
 		if (bug_flags_b) {
 			switch_media_bug_t *bug = NULL;
-			switch_core_media_bug_add(b, "bridge_dtx_test", NULL, bug_callback(bug_flags_b), NULL, 0, bug_flags_b, &bug);
+			switch_core_media_bug_add(b, "bridge_dtx_test", NULL, bug_b_callback_override ? bug_b_callback_override : bug_callback(bug_flags_b),
+									  NULL, 0, bug_flags_b, &bug);
 			if (bug && bug_b_set_flags) {
 				switch_core_media_bug_set_flag(bug, bug_b_set_flags);
 			}
@@ -145,6 +184,8 @@ static switch_bool_t measure_bridge_cng(const char *codec_vars_a, const char *co
 		switch_atomic_set(&tap_native_read_calls, 0);
 		switch_atomic_set(&write_replace_calls, 0);
 		switch_atomic_set(&record_calls, 0);
+		switch_atomic_set(&audible_frames, 0);
+		switch_atomic_set(&silent_frames, 0);
 		read_start = frame_count(a, "null_read_count");
 		write_start = frame_count(b, "null_write_count");
 		switch_yield(MEASURE_MS * 1000);
@@ -408,6 +449,138 @@ FST_SUITE_BEGIN(switch_ivr_bridge_dtx)
 		fst_requires(read_from_a >= DTX_PERIOD * 2);
 		fst_check(written_to_b > 0);
 		fst_xcheck(written_to_b * DTX_PERIOD <= read_from_a * 2, "only the forwarded frames reach leg B, no generated fill");
+	}
+	FST_TEST_END()
+
+	/* far end in DTX (SIDs), transcoded toward a leg without native DTX, no bridge_generate_comfort_noise: leg A's decoder
+	 * fills the empty slots with the comfort noise of the last SID, leg B gets a continuous stream */
+	FST_TEST_BEGIN(test_native_dtx_transcoded_fills_comfort_noise_from_the_decoder)
+	{
+		uint32_t read_from_a, written_to_b;
+
+		fst_requires(measure_bridge_cng("null_codec=AMR-WB,rate=16000,null_dtx_payload=" AMRWB_SID_BE, "null_codec=PCMU,rate=8000", DTX_PERIOD,
+										0, 0, SWITCH_FALSE, &read_from_a, &written_to_b));
+		fst_requires(read_from_a >= DTX_PERIOD * 2);
+		fst_xcheck(written_to_b * 4 >= read_from_a * 3, "comfort noise keeps leg B continuous");
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_native_dtx_transcoded_fills_comfort_noise_from_the_decoder_amr)
+	{
+		uint32_t read_from_a, written_to_b;
+
+		fst_requires(measure_bridge_cng("null_codec=AMR,rate=8000,null_dtx_payload=" AMR_SID_BE, "null_codec=PCMU,rate=8000", DTX_PERIOD,
+										0, 0, SWITCH_FALSE, &read_from_a, &written_to_b));
+		fst_requires(read_from_a >= DTX_PERIOD * 2);
+		fst_xcheck(written_to_b * 4 >= read_from_a * 3, "comfort noise keeps leg B continuous");
+	}
+	FST_TEST_END()
+
+	/* speech frames with gaps, no SID: the far end is not in DTX, the gaps are not filled with comfort noise */
+	FST_TEST_BEGIN(test_native_dtx_transcoded_does_not_fill_gaps_without_sid)
+	{
+		uint32_t read_from_a, written_to_b;
+
+		fst_requires(measure_bridge_cng("null_codec=AMR-WB,rate=16000", "null_codec=PCMU,rate=8000", DTX_PERIOD,
+										0, 0, SWITCH_FALSE, &read_from_a, &written_to_b));
+		fst_requires(read_from_a >= DTX_PERIOD * 2);
+		fst_check(written_to_b > 0);
+		fst_xcheck(written_to_b * DTX_PERIOD <= read_from_a * 2, "only the frames received reach leg B");
+	}
+	FST_TEST_END()
+
+	/* the far end goes quiet after a SID: the comfort noise stops after the hold-off */
+	FST_TEST_BEGIN(test_native_dtx_transcoded_comfort_noise_stops_when_far_end_stops_sending)
+	{
+		uint32_t read_from_a, written_to_b;
+
+		fst_requires(measure_bridge_cng("null_codec=AMR-WB,rate=16000,null_dtx_payload=" AMRWB_SID_BE, "null_codec=PCMU,rate=8000", 1000,
+										0, 0, SWITCH_FALSE, &read_from_a, &written_to_b));
+		fst_requires(read_from_a >= DTX_PERIOD * 2);
+		fst_xcheck(written_to_b <= SWITCH_NATIVE_DTX_HOLDOFF_MS / 20 + 4, "no comfort noise after the hold-off");
+	}
+	FST_TEST_END()
+
+	/* passthrough with SIDs: the far end's SIDs reach leg B, no comfort noise between them */
+	FST_TEST_BEGIN(test_native_dtx_passthrough_forwards_sids_without_fill)
+	{
+		uint32_t read_from_a, written_to_b;
+
+		fst_requires(measure_bridge_cng("null_codec=AMR-WB,rate=16000,null_dtx_payload=" AMRWB_SID_BE, "null_codec=AMR-WB,rate=16000", DTX_PERIOD,
+										0, 0, SWITCH_FALSE, &read_from_a, &written_to_b));
+		fst_requires(read_from_a >= DTX_PERIOD * 2);
+		fst_check(written_to_b > 0);
+		fst_xcheck(written_to_b * DTX_PERIOD <= read_from_a * 2, "only the forwarded SIDs reach leg B");
+	}
+	FST_TEST_END()
+
+	/* as in production: a recording on the leg written to does not stop the comfort noise */
+	FST_TEST_BEGIN(test_native_dtx_transcoded_with_recording_on_leg_b_fills_comfort_noise)
+	{
+		uint32_t read_from_a, written_to_b;
+
+		fst_requires(measure_bridge_cng("null_codec=AMR-WB,rate=16000,null_dtx_payload=" AMRWB_SID_BE, "null_codec=PCMU,rate=8000", DTX_PERIOD,
+										0, RECORD_BUG_FLAGS, SWITCH_FALSE, &read_from_a, &written_to_b));
+		fst_requires(read_from_a >= DTX_PERIOD * 2);
+		fst_xcheck(switch_atomic_read(&record_calls) > 0, "the recording on leg B runs");
+		fst_xcheck(written_to_b * 4 >= read_from_a * 3, "comfort noise keeps leg B continuous");
+	}
+	FST_TEST_END()
+
+	/* a bug on leg B makes leg A's read fill the empty slots itself: with the comfort noise, not digital silence */
+	FST_TEST_BEGIN(test_native_dtx_transcoded_with_bug_on_leg_b_fills_comfort_noise_not_silence)
+	{
+		uint32_t read_from_a, written_to_b, audible, silent;
+		switch_bool_t ok;
+
+		bug_b_callback_override = level_audio_bug;
+		ok = measure_bridge_cng("null_codec=AMR-WB,rate=16000,null_dtx_payload=" AMRWB_SID_BE, "null_codec=PCMU,rate=8000", DTX_PERIOD,
+								0, LEVEL_BUG_FLAGS, SWITCH_FALSE, &read_from_a, &written_to_b);
+		bug_b_callback_override = NULL;
+		audible = switch_atomic_read(&audible_frames);
+		silent = switch_atomic_read(&silent_frames);
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "[bridge-dtx] written to leg B: %u audible, %u silent frames\n", audible, silent);
+		fst_requires(ok);
+		fst_requires(read_from_a >= DTX_PERIOD * 2);
+		fst_xcheck(written_to_b * 4 >= read_from_a * 3, "leg B continuous");
+		fst_requires(audible + silent >= DTX_PERIOD * 2);
+		fst_xcheck(silent * 4 <= audible + silent, "comfort noise, not digital silence");
+	}
+	FST_TEST_END()
+
+	/* a recording on leg A: its read path decodes the far end's frames with a copy of the read codec, and fills the empty
+	 * slots from that copy */
+	FST_TEST_BEGIN(test_native_dtx_transcoded_with_recording_on_leg_a_fills_comfort_noise_not_silence)
+	{
+		uint32_t read_from_a, written_to_b, audible, silent;
+		switch_bool_t ok;
+
+		bug_b_callback_override = level_audio_bug;
+		ok = measure_bridge_cng("null_codec=AMR-WB,rate=16000,null_dtx_payload=" AMRWB_SID_BE, "null_codec=PCMU,rate=8000", DTX_PERIOD,
+								RECORD_BUG_FLAGS, LEVEL_BUG_FLAGS, SWITCH_FALSE, &read_from_a, &written_to_b);
+		bug_b_callback_override = NULL;
+		audible = switch_atomic_read(&audible_frames);
+		silent = switch_atomic_read(&silent_frames);
+		switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO, "[bridge-dtx] written to leg B: %u audible, %u silent frames\n", audible, silent);
+		fst_requires(ok);
+		fst_requires(read_from_a >= DTX_PERIOD * 2);
+		fst_xcheck(switch_atomic_read(&record_calls) > 0, "the recording on leg A runs");
+		fst_xcheck(written_to_b * 4 >= read_from_a * 3, "leg B continuous");
+		fst_requires(audible + silent >= DTX_PERIOD * 2);
+		fst_xcheck(silent * 4 <= audible + silent, "comfort noise, not digital silence");
+	}
+	FST_TEST_END()
+
+	/* bridge_accept_cng: the CNG is passed on to leg B as before, no comfort noise in its place */
+	FST_TEST_BEGIN(test_native_dtx_transcoded_with_bridge_accept_cng_passes_cng)
+	{
+		uint32_t read_from_a, written_to_b;
+
+		fst_requires(measure_bridge_cng("null_codec=AMR-WB,rate=16000,bridge_accept_cng=true,null_dtx_payload=" AMRWB_SID_BE,
+										"null_codec=PCMU,rate=8000", DTX_PERIOD, 0, 0, SWITCH_FALSE, &read_from_a, &written_to_b));
+		fst_requires(read_from_a >= DTX_PERIOD * 2);
+		fst_check(written_to_b > 0);
+		fst_xcheck(written_to_b * DTX_PERIOD <= read_from_a * 2, "only the frames received reach leg B as audio");
 	}
 	FST_TEST_END()
 

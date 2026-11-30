@@ -414,6 +414,71 @@ SWITCH_DECLARE(switch_bool_t) switch_core_session_native_dtx_hold(switch_core_se
 	return (bugs_replace(session_a, SMBF_READ_REPLACE) || bugs_replace(session_b, SMBF_WRITE_REPLACE)) ? SWITCH_FALSE : SWITCH_TRUE;
 }
 
+/* The decoder is asked for the empty slot (SFF_CNG, no payload): the codec contract of SWITCH_CODEC_FLAG_NATIVE_DTX.
+ * codec must be the one that decoded the far end's frames (the media bugs' copy when it did), it holds the last SID. */
+switch_status_t switch_core_native_dtx_decode(switch_core_session_t *session, switch_codec_t *codec, void *data, uint32_t *len, uint32_t *rate)
+{
+	switch_time_t last = session->native_dtx_last_frame;
+	uint8_t none[1] = { 0 };
+	unsigned int flag = SFF_CNG;
+	switch_status_t status;
+
+	if (!last || switch_mono_micro_time_now() - last >= SWITCH_NATIVE_DTX_HOLDOFF_MS * 1000 || !data ||
+		!codec || !switch_core_codec_ready(codec) || !switch_test_flag(codec, SWITCH_CODEC_FLAG_NATIVE_DTX) ||
+		codec->implementation->decoded_bytes_per_packet > *len) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	*rate = codec->implementation->actual_samples_per_second;
+	status = switch_core_codec_decode(codec, NULL, none, 0, *rate, data, len, rate, &flag);
+
+	return (status == SWITCH_STATUS_SUCCESS && *len) ? SWITCH_STATUS_SUCCESS : SWITCH_STATUS_FALSE;
+}
+
+/* the same conditions without decoding: the codec says whether its decoder is in DTX */
+switch_bool_t switch_core_native_dtx_active(switch_core_session_t *session, switch_codec_t *codec)
+{
+	switch_time_t last = session->native_dtx_last_frame;
+	switch_codec_control_type_t rtype = SCCT_NONE;
+	void *ret = NULL;
+
+	if (!last || switch_mono_micro_time_now() - last >= SWITCH_NATIVE_DTX_HOLDOFF_MS * 1000 ||
+		!codec || !switch_core_codec_ready(codec) || !switch_test_flag(codec, SWITCH_CODEC_FLAG_NATIVE_DTX)) {
+		return SWITCH_FALSE;
+	}
+
+	switch_core_codec_control(codec, SCC_CODEC_SPECIFIC, SCCT_STRING, (void *) "in_dtx", SCCT_NONE, NULL, &rtype, &ret);
+
+	return (rtype == SCCT_STRING && ret && !strcmp((const char *) ret, "true")) ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_core_session_native_dtx_fill(switch_core_session_t *session_a, switch_core_session_t *session_b,
+																	switch_frame_t *frame)
+{
+	switch_codec_t *codec;
+	switch_codec_implementation_t read_impl = { 0 }, write_impl = { 0 };
+	uint32_t len = frame->buflen, rate = 0;
+	switch_status_t status;
+
+	if (switch_core_session_get_real_read_impl(session_a, &read_impl) != SWITCH_STATUS_SUCCESS ||
+		switch_core_session_get_write_impl(session_b, &write_impl) != SWITCH_STATUS_SUCCESS ||
+		!read_impl.iananame || !write_impl.iananame || !strcasecmp(read_impl.iananame, write_impl.iananame)) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	switch_core_session_lock_codec_read(session_a);
+	codec = session_a->real_read_codec ? session_a->real_read_codec : session_a->read_codec;
+	if ((status = switch_core_native_dtx_decode(session_a, codec, frame->data, &len, &rate)) == SWITCH_STATUS_SUCCESS) {
+		frame->datalen = len;
+		frame->channels = codec->implementation->number_of_channels;
+		frame->samples = len / sizeof(int16_t) / frame->channels;
+		frame->rate = rate;
+	}
+	switch_core_session_unlock_codec_read(session_a);
+
+	return status;
+}
+
 SWITCH_DECLARE(switch_status_t) switch_core_session_get_write_impl(switch_core_session_t *session, switch_codec_implementation_t *impp)
 {
 	if (session->write_impl.codec_id) {

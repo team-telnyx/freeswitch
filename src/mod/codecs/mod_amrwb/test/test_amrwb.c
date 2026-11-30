@@ -54,6 +54,39 @@ static switch_bool_t amrwb_nonzero(const unsigned char *pcm, uint32_t len)
 	return SWITCH_FALSE;
 }
 
+static double amrwb_rms(const unsigned char *pcm, uint32_t len)
+{
+	const int16_t *s = (const int16_t *) pcm;
+	double sum = 0;
+	uint32_t i, n = len / 2;
+
+	for (i = 0; i < n; i++) {
+		sum += (double) s[i] * s[i];
+	}
+	return n ? sqrt(sum / n) : 0;
+}
+
+/* the codec's answer to "in_dtx": the core asks before leaving an empty slot to the decoder */
+static switch_bool_t amrwb_in_dtx(switch_codec_t *codec)
+{
+	switch_codec_control_type_t rtype = SCCT_NONE;
+	void *ret = NULL;
+
+	switch_core_codec_control(codec, SCC_CODEC_SPECIFIC, SCCT_STRING, (void *) "in_dtx", SCCT_NONE, NULL, &rtype, &ret);
+	return (rtype == SCCT_STRING && ret && !strcmp((const char *) ret, "true")) ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+/* an empty slot: what the core asks a native DTX decoder to fill between silence descriptors */
+static switch_status_t amrwb_decode_empty_slot(switch_codec_t *codec, unsigned char *out, uint32_t *out_len)
+{
+	unsigned char none[1] = { 0 };
+	uint32_t rate = 16000;
+	unsigned int flag = SFF_CNG;
+
+	*out_len = SWITCH_RECOMMENDED_BUFFER_SIZE;
+	return switch_core_codec_decode(codec, NULL, none, 0, 16000, out, out_len, &rate, &flag);
+}
+
 /* decode the same five frames of a 440 Hz tone on both decoders */
 static void amrwb_prime(switch_codec_t *a, switch_codec_t *b, const char *fmtp, switch_memory_pool_t *pool)
 {
@@ -874,6 +907,77 @@ FST_CORE_BEGIN(".")
 			fst_check(switch_core_codec_decode(&codec, NULL, (void *) two_sid_oa, sizeof(two_sid_oa), 16000, out, &out_len, &rate, &flag) == SWITCH_STATUS_SUCCESS);
 			fst_check_int_equals(out_len, 1280);
 			switch_core_codec_destroy(&codec);
+		}
+		FST_TEST_END()
+
+		/* after a SID, an empty slot is filled with the comfort noise the SID describes, at its level, for as long as
+		 * the far end stays in DTX (a SID update every 8th frame) */
+		FST_TEST_BEGIN(amrwb_empty_slot_after_sid_continues_comfort_noise)
+		{
+			switch_codec_t codec = { 0 };
+			static unsigned char sid_be[] = "\xf4\xf8\xf7\xcf\x78\x00\x80";
+			unsigned char out[SWITCH_RECOMMENDED_BUFFER_SIZE];
+			uint32_t out_len = sizeof(out), rate = 16000;
+			unsigned int flag = 0;
+			double sid_rms, rms;
+			int slot;
+
+			fst_requires(amrwb_init(&codec, "mode-set=0,1,2;octet-align=0", SWITCH_CODEC_FLAG_DECODE, fst_pool) == SWITCH_STATUS_SUCCESS);
+			fst_requires(switch_core_codec_decode(&codec, NULL, sid_be, sizeof(sid_be) - 1, 16000, out, &out_len, &rate, &flag) == SWITCH_STATUS_SUCCESS);
+			fst_requires(out_len == 640);
+			sid_rms = amrwb_rms(out, out_len);
+			fst_requires(sid_rms > 0);
+			fst_check(amrwb_in_dtx(&codec));
+
+			for (slot = 1; slot < 8 * 4; slot++) {
+				if (slot % 8 == 0) {
+					out_len = sizeof(out);
+					flag = 0;
+					fst_requires(switch_core_codec_decode(&codec, NULL, sid_be, sizeof(sid_be) - 1, 16000, out, &out_len, &rate, &flag) == SWITCH_STATUS_SUCCESS);
+					continue;
+				}
+				fst_check(amrwb_decode_empty_slot(&codec, out, &out_len) == SWITCH_STATUS_SUCCESS);
+				fst_check_int_equals(out_len, 640);
+				rms = amrwb_rms(out, out_len);
+				fst_xcheck(rms > sid_rms / 4 && rms < sid_rms * 4, "comfort noise at the level of the SID");
+			}
+			switch_core_codec_destroy(&codec);
+		}
+		FST_TEST_END()
+
+		/* no SID since the last speech frame (or none at all): an empty slot is a gap, not DTX, and is not filled */
+		FST_TEST_BEGIN(amrwb_empty_slot_without_sid_is_not_filled)
+		{
+			switch_codec_t codec = { 0 }, encoder = { 0 };
+			static unsigned char sid_be[] = "\xf4\xf8\xf7\xcf\x78\x00\x80";
+			int16_t pcm[320];
+			unsigned char speech[SWITCH_RECOMMENDED_BUFFER_SIZE], out[SWITCH_RECOMMENDED_BUFFER_SIZE];
+			uint32_t speech_len = sizeof(speech), out_len = sizeof(out), rate = 16000;
+			unsigned int flag = 0;
+			int i;
+
+			fst_requires(amrwb_init(&codec, "mode-set=0,1,2;octet-align=0", SWITCH_CODEC_FLAG_DECODE, fst_pool) == SWITCH_STATUS_SUCCESS);
+			fst_requires(amrwb_init(&encoder, "mode-set=0,1,2;octet-align=0", SWITCH_CODEC_FLAG_ENCODE, fst_pool) == SWITCH_STATUS_SUCCESS);
+
+			fst_check(!amrwb_in_dtx(&codec));
+			fst_check(amrwb_decode_empty_slot(&codec, out, &out_len) == SWITCH_STATUS_BREAK);
+			fst_check_int_equals(out_len, 0);
+
+			for (i = 0; i < 320; i++) {
+				pcm[i] = (int16_t) (8000 * sin(2 * M_PI * 440 * i / 16000));
+			}
+			fst_requires(switch_core_codec_encode(&encoder, NULL, pcm, sizeof(pcm), 16000, speech, &speech_len, &rate, &flag) == SWITCH_STATUS_SUCCESS);
+
+			/* SID, then speech: the speech ends DTX */
+			fst_requires(switch_core_codec_decode(&codec, NULL, sid_be, sizeof(sid_be) - 1, 16000, out, &out_len, &rate, &flag) == SWITCH_STATUS_SUCCESS);
+			out_len = sizeof(out);
+			fst_requires(switch_core_codec_decode(&codec, NULL, speech, speech_len, 16000, out, &out_len, &rate, &flag) == SWITCH_STATUS_SUCCESS);
+			fst_check(!amrwb_in_dtx(&codec));
+			fst_check(amrwb_decode_empty_slot(&codec, out, &out_len) == SWITCH_STATUS_BREAK);
+			fst_check_int_equals(out_len, 0);
+
+			switch_core_codec_destroy(&codec);
+			switch_core_codec_destroy(&encoder);
 		}
 		FST_TEST_END()
 
