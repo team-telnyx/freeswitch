@@ -175,6 +175,93 @@ static switch_status_t media_read(switch_frame_t *frame, switch_io_flag_t io_fla
 	return switch_rtp_zerocopy_read_frame(media_rtp, frame, io_flags);
 }
 
+static void media_audio_packet(uint8_t *packet, uint16_t seq, uint32_t ts, int marker)
+{
+	media_fork_packet(packet, seq);
+	ts = htonl(ts);
+	memcpy(packet + 4, &ts, sizeof(ts));
+	if (marker) packet[1] |= 0x80;
+}
+
+/*
+ * A DTX sender starts a talkspurt after a silence gap and sends its frames in
+ * pairs: the marked first frame and the second frame land in the socket
+ * together. Both frames have to come out of the read path.
+ */
+static switch_bool_t media_marked_pair_case(int timed, int autoflush, int ignore_mark_bit, uint32_t gap_frames, const char **why)
+{
+	uint8_t packet[172];
+	switch_frame_t frame = {0};
+	switch_rtp_stats_t *stats;
+	uint16_t seq;
+	uint32_t ts;
+	switch_bool_t ok = SWITCH_FALSE;
+
+	*why = "setup";
+	if (!media_open(timed)) goto done;
+	if (ignore_mark_bit) switch_rtp_intentional_bugs(media_rtp, RTP_BUG_IGNORE_MARK_BIT);
+	/* As during a bridge, where autoflush is on by default. */
+	if (autoflush) switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_STICKY_FLUSH);
+
+	/* A short first talkspurt, read one frame at a time. */
+	for (seq = 1; seq <= 3; seq++) {
+		media_audio_packet(packet, seq, 16000 + seq * 160, seq == 1);
+		if (!send_udp_packet(media_fd, media_port, packet, sizeof(packet)) || !media_ready()) goto done;
+		*why = seq == 1 ? "marked frame not read" : seq == 2 ? "frame after the marked frame was dropped" : "talkspurt frame not read";
+		if (media_read(&frame, SWITCH_IO_FLAG_NONE) != SWITCH_STATUS_SUCCESS ||
+			switch_test_flag(&frame, SFF_CNG) || frame.seq != seq) goto done;
+	}
+
+	/* gap_frames of DTX silence, then two talkspurts sent as marked pairs. */
+	ts = 16000 + 3 * 160 + gap_frames * 160;
+	for (seq = 4; seq <= 7; seq += 2) {
+		media_audio_packet(packet, seq, ts, 1);
+		if (!send_udp_packet(media_fd, media_port, packet, sizeof(packet))) goto done;
+		media_audio_packet(packet, seq + 1, ts + 160, 0);
+		if (!send_udp_packet(media_fd, media_port, packet, sizeof(packet))) goto done;
+
+		*why = "marked frame not read";
+		if (!media_ready() || media_read(&frame, SWITCH_IO_FLAG_NONE) != SWITCH_STATUS_SUCCESS ||
+			switch_test_flag(&frame, SFF_CNG) || frame.seq != seq) goto done;
+		*why = "frame queued behind the marked frame was dropped";
+		if (!media_ready() || media_read(&frame, SWITCH_IO_FLAG_NONE) != SWITCH_STATUS_SUCCESS ||
+			switch_test_flag(&frame, SFF_CNG) || frame.seq != seq + 1) goto done;
+		media_audio_packet(packet, seq + 1, ts + 160, 0);
+		*why = "wrong payload behind the marked frame";
+		if (frame.datalen != 160 || memcmp(frame.data, packet + 12, 160)) goto done;
+		ts += 2 * 160 + gap_frames * 160;
+	}
+
+	*why = "packets flushed";
+	stats = switch_rtp_get_stats(media_rtp, NULL);
+	if (!stats || stats->inbound.flush_packet_count != 0) goto done;
+
+	*why = NULL;
+	ok = SWITCH_TRUE;
+ done:
+	media_cleanup();
+	return ok;
+}
+
+/*
+ * Untimed, timed and timed-with-autoflush reads, each after a 400 ms silence
+ * and after speech that resumes 40 ms after the last SID.
+ */
+#define MARKED_PAIR_CASES(ignore_mark_bit) do { \
+		int i_; \
+		static const char *modes_[] = { "untimed", "timed", "timed autoflush" }; \
+		for (i_ = 0; i_ < 6; i_++) { \
+			const char *why_ = NULL; \
+			int mode_ = i_ % 3; \
+			uint32_t gap_ = i_ < 3 ? 20 : 2; \
+			switch_bool_t ok_ = media_marked_pair_case(mode_ > 0, mode_ == 2, ignore_mark_bit, gap_, &why_); \
+			char msg_[128]; \
+			switch_snprintf(msg_, sizeof(msg_), "%s read, %u-frame gap: %s", \
+				modes_[mode_], gap_, why_ ? why_ : "ok"); \
+			fst_xcheck(ok_, msg_); \
+		} \
+	} while (0)
+
 static switch_bool_t recv_rtp_pt_ts(int fd, switch_payload_t pt, uint32_t *ts, uint8_t *m, int timeout_ms)
 {
 	fd_set read_fds;
@@ -2130,6 +2217,17 @@ FST_TEARDOWN_END()
 			}
 			media_cleanup();
 		}
+	}
+	FST_TEST_END()
+	FST_TEST_BEGIN(test_marked_pair_after_dtx_gap_ignoring_mark_bit)
+	{
+		/* Control: with the marker ignored, both frames of each pair arrive. */
+		MARKED_PAIR_CASES(1);
+	}
+	FST_TEST_END()
+	FST_TEST_BEGIN(test_marked_pair_after_dtx_gap_keeps_both_frames)
+	{
+		MARKED_PAIR_CASES(0);
 	}
 	FST_TEST_END()
 	FST_TEST_BEGIN(test_session_with_rtp)
