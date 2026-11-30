@@ -1373,7 +1373,7 @@ static xmlrpc_value *freeswitch_batch(xmlrpc_env * const envP, xmlrpc_value * co
 			break;
 		}
 
-		xmlrpc_read_string(envP, value, &response);
+		xmlrpc_read_string(envP, value, (const char **) &response);
 		if (envP->fault_occurred) {
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_ERROR, "Failed to read command response!\n");
 			xmlrpc_DECREF(command);
