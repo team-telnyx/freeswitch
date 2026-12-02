@@ -17,6 +17,9 @@ typedef enum {
 
 #define SWITCH_RTP_ICE_SELECTED_PAIR_CHECK_HISTORY 4
 
+/* Datagrams one public RTP read may reject before it stops reading the socket. */
+#define SWITCH_RTP_PVT_MAX_REJECTED_PER_READ 256
+
 #define SWITCH_RTP_DTLS_IDENTITY_MAX_FINGERPRINTS 8
 #define SWITCH_RTP_DTLS_IDENTITY_ALGORITHM_LEN 32
 #define SWITCH_RTP_DTLS_IDENTITY_VALUE_LEN 192
@@ -172,6 +175,54 @@ typedef struct {
 	uint8_t ice_selected_pair_check_count;
 } switch_rtp_pvt_transport_snapshot_t;
 
+typedef struct {
+	switch_status_t status;
+	switch_size_t bytes;
+	switch_bool_t has_rtp;
+	switch_bool_t has_rtcp;
+	switch_bool_t has_ice;
+	switch_bool_t has_dtls;
+	switch_bool_t autoadj;
+	int inbound_media_idx;
+	uint32_t rejected;
+	int rtp_dos_count;
+	int dtls_dos_count;
+	int stun_dos_count;
+} switch_rtp_pvt_receive_result_t;
+
+typedef enum {
+	SWITCH_RTP_PVT_INJECT_DOS_RTP = 0,
+	SWITCH_RTP_PVT_INJECT_DOS_RTCP,
+	SWITCH_RTP_PVT_INJECT_DOS_DTLS,
+	SWITCH_RTP_PVT_INJECT_DOS_STUN,
+	SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN
+} switch_rtp_pvt_inject_dos_category_t;
+
+typedef struct {
+	uint32_t count;
+	uint32_t pps;
+	switch_time_t window_start;
+	switch_time_t last_alert;
+	switch_bool_t first_window;
+	switch_bool_t maintain;
+	uint32_t maintenance_runs;
+} switch_rtp_pvt_inject_dos_state_t;
+
+typedef struct {
+	switch_bool_t available;
+	uint32_t tracked;
+	uint32_t capacity;
+	uint32_t slots;
+	uint32_t probes;
+	uint32_t expire_per_step;
+	uint32_t untracked;
+	uint32_t tombstones;
+	switch_time_t age_limit;
+	uint32_t threshold;
+	uint32_t wait_for_advertised_us;
+	switch_time_t ptime_us;
+} switch_rtp_pvt_auto_adj_state_t;
+
 typedef enum {
 	SWITCH_RTP_PVT_DTLS_RESTART_RESET = 0,
 	SWITCH_RTP_PVT_DTLS_RESTART_PRESERVE,
@@ -252,6 +303,27 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_dtls_step(switch_rtp_t *rtp_sessi
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_dtls_input_from(switch_rtp_t *rtp_session,
 	dtls_type_t type, const char *host, switch_port_t port, const void *input, switch_size_t input_len);
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_dtls_timer_tick(switch_rtp_t *rtp_session, dtls_type_t type);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_receive_once(switch_rtp_t *rtp_session, uint32_t timeout_ms,
+	switch_rtp_pvt_receive_result_t *result);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_media_liveness(switch_rtp_t *rtp_session,
+	switch_time_t *last_media, uint32_t *missed_count);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_srtp_recv_errors(switch_rtp_t *rtp_session, uint32_t *errors);
+/* Datagrams the admission checks rejected; wraps, only differences are meaningful. */
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_rejected_total(switch_rtp_t *rtp_session, uint32_t *rejected);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_inject_dos_state(switch_rtp_t *rtp_session,
+	switch_rtp_pvt_inject_dos_category_t category, switch_rtp_pvt_inject_dos_state_t *state);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_set_inject_dos_count(switch_rtp_t *rtp_session,
+	switch_rtp_pvt_inject_dos_category_t category, uint32_t count);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_pin_inject_dos_clock(switch_rtp_t *rtp_session, switch_time_t now);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_inject_dos_tick_at(switch_rtp_t *rtp_session, switch_time_t now);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_state(switch_rtp_t *rtp_session, switch_rtp_pvt_auto_adj_state_t *state);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_auto_adj_check_at(switch_rtp_t *rtp_session, const char *host,
+	switch_time_t now, switch_bool_t *reject);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_source(switch_rtp_t *rtp_session, const char *host,
+	int *pppt, switch_time_t *last_seen);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_home_slot(switch_rtp_t *rtp_session, const char *host, uint32_t *slot);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_drop_auto_adj_table(switch_rtp_t *rtp_session);
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_auto_adj_reconfigure(switch_rtp_t *rtp_session, switch_bool_t table_fails);
 SWITCH_DECLARE(switch_bool_t) switch_rtp_pvt_should_preserve_active_dtls_tuple(switch_sockaddr_t *current_addr,
 	switch_sockaddr_t *handshake_peer_addr, dtls_state_t dtls_state, switch_bool_t handshake_peer_set, switch_bool_t is_rtcp);
 SWITCH_DECLARE(switch_bool_t) switch_rtp_pvt_ice_selection_complete(const ice_t *ice, switch_bool_t rtcp_muxed);

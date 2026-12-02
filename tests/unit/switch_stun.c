@@ -426,6 +426,211 @@ static switch_bool_t setup_controlling_lock_unlisted_restart(switch_bool_t enabl
 		IPR_RTP, ICE_VANILLA, *params) == SWITCH_STATUS_SUCCESS && switch_rtp_pvt_ice_restart_pending(rtp);
 }
 
+/* Non-ICE DTLS-SRTP pair for the foreign-tuple admission tests: restart_fixture.rtp[0] is FS,
+ * rtp[1] the peer, restart_fixture.alternate a third source. */
+#define NON_ICE_DTLS_FS_PORT 25400
+#define NON_ICE_DTLS_PEER_PORT 25402
+#define NON_ICE_DTLS_INJECTOR_PORT 25404
+#define NON_ICE_DTLS_UNUSED_PORT 25412
+#define NON_ICE_DTLS_ADVERTISED "127.0.0.2"
+
+/* Handshake record in an epoch no association uses: DTLS discards it without an alert. */
+static const uint8_t non_ice_dtls_junk[] = { 22, 0xfe, 0xfd, 0x00, 0x05, 0, 0, 0, 0, 0, 1, 0x00, 0x04, 0xde, 0xad, 0xbe, 0xef };
+/* Plaintext ClientHello header with a truncated body. */
+static const uint8_t non_ice_dtls_plain_hello[] = { 22, 0xfe, 0xff, 0x00, 0x00, 0, 0, 0, 0, 0, 9, 0x00, 0x0c,
+	1, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20 };
+/* Application data in the current epoch that does not authenticate. */
+static const uint8_t non_ice_dtls_app_data[] = { 23, 0xfe, 0xfd, 0x00, 0x01, 0, 0, 0, 0, 0, 7, 0x00, 0x10,
+	1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+
+static struct {
+	switch_sockaddr_t *peer_wake;
+	switch_sockaddr_t *fs_addr;
+	dtls_fingerprint_t fingerprints[2];	/* the associations keep pointers to these */
+} non_ice_dtls;
+
+static switch_status_t non_ice_dtls_open(int fs_client, const char *peer_bind, const char *advertised_host,
+	switch_port_t advertised_port, switch_bool_t autoadj)
+{
+	switch_core_session_t **sessions = restart_fixture.sessions;
+	switch_rtp_t **rtp = restart_fixture.rtp;
+	switch_rtp_flag_t flags[SWITCH_RTP_FLAG_INVALID];
+	dtls_fingerprint_t *fingerprints = non_ice_dtls.fingerprints;
+	switch_memory_pool_t *pool = NULL;
+	switch_call_cause_t cause;
+	switch_sockaddr_t *bind_addr = NULL;
+	const char *err = NULL;
+	int i;
+
+	memset(&non_ice_dtls, 0, sizeof(non_ice_dtls));
+	for (i = 0; i < 2; i++) {
+		memset(flags, 0, sizeof(flags));
+		flags[SWITCH_RTP_FLAG_RTCP_MUX] = 1;
+		flags[SWITCH_RTP_FLAG_NOBLOCK] = 1;
+		if (switch_ivr_originate(NULL, &sessions[i], &cause, "null/+15553334444", 2,
+				NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) != SWITCH_STATUS_SUCCESS) {
+			return SWITCH_STATUS_FALSE;
+		}
+		pool = switch_core_session_get_pool(sessions[i]);
+		switch_core_memory_pool_set_data(pool, "__session", sessions[i]);
+		rtp[i] = switch_rtp_new(i ? peer_bind : rx_host, i ? NON_ICE_DTLS_PEER_PORT : NON_ICE_DTLS_FS_PORT,
+			i ? rx_host : advertised_host, i ? NON_ICE_DTLS_FS_PORT : advertised_port, TEST_PT, 160, 20000,
+			flags, NULL, &err, pool);
+		if (!rtp[i]) return SWITCH_STATUS_FALSE;
+		switch_core_media_set_rtp_session(sessions[i], SWITCH_MEDIA_TYPE_AUDIO, rtp[i]);
+		switch_rtp_clear_flag(rtp[i], SWITCH_RTP_FLAG_PAUSE);
+		switch_rtp_intentional_bugs(rtp[i], RTP_BUG_ACCEPT_ANY_PAYLOAD);
+		if (switch_socket_timeout_set(switch_rtp_get_rtp_socket(rtp[i]), 10000) != SWITCH_STATUS_SUCCESS) {
+			return SWITCH_STATUS_FALSE;
+		}
+		fingerprints[i].type = "sha-256";
+		if (!switch_core_cert_gen_fingerprint(DTLS_SRTP_FNAME, &fingerprints[i])) return SWITCH_STATUS_FALSE;
+	}
+	if (autoadj) switch_rtp_set_flag(rtp[0], SWITCH_RTP_FLAG_AUTOADJ);
+	if (switch_rtp_add_dtls(rtp[0], &fingerprints[0], &fingerprints[1],
+			DTLS_TYPE_RTP | (fs_client ? DTLS_TYPE_CLIENT : DTLS_TYPE_SERVER), 1) != SWITCH_STATUS_SUCCESS ||
+		switch_rtp_add_dtls(rtp[1], &fingerprints[1], &fingerprints[0],
+			DTLS_TYPE_RTP | (fs_client ? DTLS_TYPE_SERVER : DTLS_TYPE_CLIENT), 1) != SWITCH_STATUS_SUCCESS) {
+		return SWITCH_STATUS_FALSE;
+	}
+	pool = switch_core_session_get_pool(sessions[0]);
+	if (switch_sockaddr_info_get(&non_ice_dtls.peer_wake, rx_host, SWITCH_UNSPEC, NON_ICE_DTLS_PEER_PORT, 0,
+			pool) != SWITCH_STATUS_SUCCESS ||
+		switch_sockaddr_info_get(&non_ice_dtls.fs_addr, rx_host, SWITCH_UNSPEC, NON_ICE_DTLS_FS_PORT, 0,
+			pool) != SWITCH_STATUS_SUCCESS ||
+		switch_sockaddr_info_get(&bind_addr, rx_host, SWITCH_UNSPEC, NON_ICE_DTLS_INJECTOR_PORT, 0,
+			pool) != SWITCH_STATUS_SUCCESS ||
+		switch_socket_create(&restart_fixture.alternate, AF_INET, SOCK_DGRAM, 0, pool) != SWITCH_STATUS_SUCCESS ||
+		switch_socket_bind(restart_fixture.alternate, bind_addr) != SWITCH_STATUS_SUCCESS) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+static void non_ice_dtls_close(void)
+{
+	int i;
+
+	if (restart_fixture.alternate) {
+		switch_socket_close(restart_fixture.alternate);
+		restart_fixture.alternate = NULL;
+	}
+	for (i = 0; i < 2; i++) {
+		if (!restart_fixture.sessions[i]) continue;
+		switch_core_media_set_rtp_session(restart_fixture.sessions[i], SWITCH_MEDIA_TYPE_AUDIO, NULL);
+		if (restart_fixture.rtp[i]) {
+			switch_rtp_destroy(&restart_fixture.rtp[i]);
+			restart_fixture.rtp[i] = NULL;
+		}
+		switch_channel_hangup(switch_core_session_get_channel(restart_fixture.sessions[i]), SWITCH_CAUSE_NORMAL_CLEARING);
+		switch_core_session_rwunlock(restart_fixture.sessions[i]);
+		restart_fixture.sessions[i] = NULL;
+	}
+	memset(&non_ice_dtls, 0, sizeof(non_ice_dtls));
+}
+
+static switch_status_t non_ice_dtls_inject(const uint8_t *data, switch_size_t len)
+{
+	return switch_socket_sendto(restart_fixture.alternate, non_ice_dtls.fs_addr, 0, (const char *)data, &len);
+}
+
+/* Read both sides until both associations are READY or the timeout passes. Only the peer gets filler
+ * datagrams to wake its reads, sent from FS's own tuple; FS receives only DTLS from the peer (and the
+ * third source when inject is set, before each FS read). With drop_final_flight, everything queued at
+ * the client's socket right after the server leaves HANDSHAKE is discarded once; *dropped counts the
+ * DTLS datagrams among it. */
+static void non_ice_dtls_drive(int fs_client, switch_time_t timeout_us, switch_bool_t drop_final_flight,
+	switch_bool_t inject, int *dropped)
+{
+	switch_rtp_t **rtp = restart_fixture.rtp;
+	int server = fs_client ? 1 : 0;
+	switch_bool_t drop_pending = drop_final_flight;
+	switch_time_t deadline = switch_micro_time_now() + timeout_us;
+	uint8_t filler[13] = { 0x80, TEST_PT };
+	uint8_t buf[2048];
+	switch_sockaddr_t *from = NULL;
+	switch_size_t len;
+	int i;
+
+	if (dropped) *dropped = 0;
+	switch_sockaddr_create(&from, switch_core_session_get_pool(restart_fixture.sessions[0]));
+	do {
+		if (switch_rtp_dtls_state(rtp[1], DTLS_TYPE_RTP) != DS_READY) {
+			len = sizeof(filler);
+			switch_socket_sendto(switch_rtp_get_rtp_socket(rtp[0]), non_ice_dtls.peer_wake, 0, (char *)filler, &len);
+		}
+		for (i = 0; i < 2; i++) {
+			switch_frame_t frame = { 0 };
+
+			if (!i && inject) non_ice_dtls_inject(non_ice_dtls_junk, sizeof(non_ice_dtls_junk));
+			switch_rtp_zerocopy_read_frame(rtp[i], &frame, SWITCH_IO_FLAG_NOBLOCK);
+			if (drop_pending && i == server && switch_rtp_dtls_state(rtp[server], DTLS_TYPE_RTP) > DS_HANDSHAKE) {
+				drop_pending = SWITCH_FALSE;
+				for (;;) {
+					len = sizeof(buf);
+					if (switch_socket_recvfrom(from, switch_rtp_get_rtp_socket(rtp[1 - server]), 0, (char *)buf,
+							&len) != SWITCH_STATUS_SUCCESS || !len) {
+						break;
+					}
+					if (dropped && buf[0] >= 20 && buf[0] <= 63) (*dropped)++;
+				}
+			}
+		}
+		if (switch_rtp_dtls_state(rtp[0], DTLS_TYPE_RTP) == DS_READY &&
+			switch_rtp_dtls_state(rtp[1], DTLS_TYPE_RTP) == DS_READY) {
+			break;
+		}
+		switch_sleep(1000);
+	} while (switch_micro_time_now() < deadline);
+}
+
+/* FS still sends to the peer's SDP address, for media and DTLS. */
+static switch_bool_t non_ice_dtls_destination_is_advertised(switch_port_t port)
+{
+	switch_rtp_pvt_transport_snapshot_t snapshot;
+	char host[80] = "";
+	const char *rtp_host = switch_rtp_get_remote_host(restart_fixture.rtp[0]);
+
+	if (switch_rtp_pvt_get_transport_snapshot(restart_fixture.rtp[0], IPR_RTP, &snapshot) != SWITCH_STATUS_SUCCESS ||
+		!snapshot.dtls_remote_addr) {
+		return SWITCH_FALSE;
+	}
+	switch_get_addr(host, sizeof(host), (switch_sockaddr_t *)snapshot.dtls_remote_addr);
+
+	return rtp_host && !strcmp(rtp_host, NON_ICE_DTLS_ADVERTISED) && switch_rtp_get_remote_port(restart_fixture.rtp[0]) == port &&
+		!strcmp(host, NON_ICE_DTLS_ADVERTISED) && snapshot.dtls_remote_port == port;
+}
+
+static switch_status_t non_ice_dtls_write(int writer, uint8_t fill)
+{
+	uint8_t payload[160];
+	switch_frame_flag_t flags = 0;
+	static uint32_t ts = 0;
+
+	memset(payload, fill, sizeof(payload));
+	ts += 160;
+	return switch_rtp_write_manual(restart_fixture.rtp[writer], payload, sizeof(payload), 0, TEST_PT, ts, &flags) > 0 ?
+		SWITCH_STATUS_SUCCESS : SWITCH_STATUS_FALSE;
+}
+
+/* The reader takes one SRTP packet from the peer that unprotects (the authentication tag checks
+ * out) to the full RTP length, with nothing rejected. */
+static switch_bool_t non_ice_dtls_read_srtp(int reader)
+{
+	switch_rtp_pvt_receive_result_t rx;
+
+	switch_sleep(3000);
+	return switch_rtp_pvt_receive_once(restart_fixture.rtp[reader], 200, &rx) == SWITCH_STATUS_SUCCESS &&
+		rx.has_rtp && !rx.rejected && rx.bytes == 12 + 160;
+}
+
+/* SRTP keyed by the handshake decodes in the other direction from the writer. */
+static switch_bool_t non_ice_dtls_srtp_flows(int writer)
+{
+	return non_ice_dtls_write(writer, writer ? 0x3c : 0xc3) == SWITCH_STATUS_SUCCESS && non_ice_dtls_read_srtp(1 - writer);
+}
+
 static void fsctl_debug(switch_core_session_t *session) 
 {
 		switch_stream_handle_t stream = { 0 };
@@ -2808,8 +3013,36 @@ FST_TEARDOWN_END()
 			ctx.rtp = switch_rtp_new(rx_host, 26300, rx_host, 26302, TEST_PT, 160, 20000, flags, NULL, &err, pool);
 			if (!fst_check(ctx.rtp != NULL)) goto reset_reader_cleanup;
 			if (!fst_check(switch_rtp_activate_rtcp(ctx.rtp, 100, 26302, SWITCH_TRUE) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
-			if (!fst_check(switch_socket_create(&ctx.sender, AF_INET, SOCK_DGRAM, 0, pool) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
 			if (!fst_check(switch_sockaddr_info_get(&ctx.target, rx_host, SWITCH_UNSPEC, 26300, 0, pool) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
+			{
+				/* Control: receiver reports from a port other than the remote one are rejected
+				 * before they reach RTCP processing. */
+				switch_socket_t *foreign = NULL;
+				switch_rtp_pvt_receive_result_t rx;
+				uint8_t rr[32] = { 0x81, 201, 0, 7, 0x12, 0x34, 0x56, 0x78 };
+				uint32_t report_ssrc = htonl(switch_rtp_get_ssrc(ctx.rtp));
+				switch_size_t len;
+
+				memcpy(rr + 8, &report_ssrc, sizeof(report_ssrc));
+				if (!fst_check(switch_socket_create(&foreign, AF_INET, SOCK_DGRAM, 0, pool) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
+				len = sizeof(rr);
+				switch_socket_sendto(foreign, ctx.target, 0, (char *)rr, &len);
+				memset(&rx, 0, sizeof(rx));
+				fst_check(switch_rtp_pvt_receive_once(ctx.rtp, 1000, &rx) == SWITCH_STATUS_SUCCESS);
+				switch_socket_close(foreign);
+				fst_check(rx.rejected == 1);
+				memset(&report, 0, sizeof(report));
+				fst_check(!(switch_rtcp_zerocopy_read_frame(ctx.rtp, &report) == SWITCH_STATUS_SUCCESS && report.report_count));
+			}
+			{
+				/* The reports the reader must see come from the remote address. */
+				switch_sockaddr_t *sender_addr = NULL;
+
+				if (!fst_check(switch_socket_create(&ctx.sender, AF_INET, SOCK_DGRAM, 0, pool) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
+				if (!fst_check(switch_socket_opt_set(ctx.sender, SWITCH_SO_REUSEADDR, 1) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
+				if (!fst_check(switch_sockaddr_info_get(&sender_addr, rx_host, SWITCH_UNSPEC, 26302, 0, pool) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
+				if (!fst_check(switch_socket_bind(ctx.sender, sender_addr) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
+			}
 			if (!fst_check(switch_threadattr_create(&attr, pool) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
 			switch_atomic_set(&ctx.running, 1);
 			if (!fst_check(switch_thread_create(&sender, attr, send_control_only, &ctx, pool) == SWITCH_STATUS_SUCCESS)) goto reset_reader_cleanup;
@@ -2888,6 +3121,148 @@ FST_TEARDOWN_END()
 			fst_check(before.ice_remote_port == after.ice_remote_port);
 			fst_check(before.dtls_context == after.dtls_context && before.dtls_ssl == after.dtls_ssl);
 			fst_check(switch_sockaddr_get_port(switch_rtp_session_get_remote_addr(*rtp)) == 26402);
+		}
+		FST_TEST_END()
+
+		FST_TEST_BEGIN(test_non_ice_dtls_handshake_from_unadvertised_source)
+		{
+			/* A DTLS-SRTP peer without ICE whose datagrams come from a tuple other than its SDP
+			 * address, which still reaches it (multi-homed host, NAT with a reachable advertised
+			 * address). No SRTP media flows before the keys exist, so auto-adjust has nothing to
+			 * learn from: the handshake has to work from the foreign tuple. A third source sends
+			 * discardable DTLS before the peer and between reads, so a first-source pin would show. */
+			int role, autoadj;
+
+			fst_requires_module("mod_loopback");
+			for (autoadj = 0; autoadj < 2; autoadj++) {
+				for (role = 0; role < 2; role++) {
+					switch_time_t liveness_before = 0, liveness_after = 0;
+					uint32_t missed = 0;
+					int w;
+
+					fst_requires(non_ice_dtls_open(role, "0.0.0.0", NON_ICE_DTLS_ADVERTISED, NON_ICE_DTLS_PEER_PORT,
+						autoadj) == SWITCH_STATUS_SUCCESS);
+					/* Handshake records admitted from the foreign tuple are media activity: before READY
+					 * nothing else reaches FS, so last_media can only move through that admission. */
+					switch_rtp_set_media_timeout(restart_fixture.rtp[0], 600000);
+					fst_requires(switch_rtp_pvt_get_media_liveness(restart_fixture.rtp[0], &liveness_before, &missed) ==
+						SWITCH_STATUS_SUCCESS);
+					for (w = 0; w < 200 && switch_micro_time_now() <= liveness_before + 1000; w++) switch_sleep(5000);
+					fst_requires(switch_micro_time_now() > liveness_before);
+					fst_requires(non_ice_dtls_inject(non_ice_dtls_junk, sizeof(non_ice_dtls_junk)) == SWITCH_STATUS_SUCCESS);
+					non_ice_dtls_drive(role, 5000000, SWITCH_FALSE, SWITCH_TRUE, NULL);
+					fst_requires(switch_rtp_pvt_get_media_liveness(restart_fixture.rtp[0], &liveness_after, &missed) ==
+						SWITCH_STATUS_SUCCESS);
+					fst_check(liveness_after > liveness_before);
+					fprintf(stderr, "non-ICE foreign-tuple DTLS, FS %s, autoadj %d: fs=%d peer=%d\n",
+						role ? "client" : "server", autoadj, switch_rtp_dtls_state(restart_fixture.rtp[0], DTLS_TYPE_RTP),
+						switch_rtp_dtls_state(restart_fixture.rtp[1], DTLS_TYPE_RTP));
+					fst_check(switch_rtp_dtls_state(restart_fixture.rtp[0], DTLS_TYPE_RTP) == DS_READY);
+					fst_check(switch_rtp_dtls_state(restart_fixture.rtp[1], DTLS_TYPE_RTP) == DS_READY);
+					fst_check(non_ice_dtls_destination_is_advertised(NON_ICE_DTLS_PEER_PORT));
+					fst_check(non_ice_dtls_srtp_flows(0));
+					non_ice_dtls_close();
+				}
+			}
+
+			/* Negative control: replies go to the SDP address, never to the source tuple. With nothing
+			 * listening there, neither role completes, as on the unprotected code. */
+			for (role = 0; role < 2; role++) {
+				fst_requires(non_ice_dtls_open(role, "0.0.0.0", NON_ICE_DTLS_ADVERTISED, NON_ICE_DTLS_UNUSED_PORT,
+					SWITCH_TRUE) == SWITCH_STATUS_SUCCESS);
+				non_ice_dtls_drive(role, 2500000, SWITCH_FALSE, SWITCH_FALSE, NULL);
+				fst_check(switch_rtp_dtls_state(restart_fixture.rtp[0], DTLS_TYPE_RTP) != DS_READY);
+				fst_check(switch_rtp_dtls_state(restart_fixture.rtp[1], DTLS_TYPE_RTP) != DS_READY);
+				fst_check(non_ice_dtls_destination_is_advertised(NON_ICE_DTLS_UNUSED_PORT));
+				non_ice_dtls_close();
+			}
+		}
+		FST_TEST_END()
+
+		FST_TEST_BEGIN(test_non_ice_dtls_lost_final_flight_from_unadvertised_source)
+		{
+			/* The server's final flight is lost once, after the server has left HANDSHAKE. The client
+			 * retransmits; in the FS server role that retransmission arrives at a READY association
+			 * from the foreign tuple and must reach the bounded final-flight recovery, in the FS client
+			 * role the server's repeat reaches FS in HANDSHAKE. Then records from a third source at READY
+			 * change neither the association, the destination nor the SRTP flow. */
+			int role, dropped, i, k;
+			const uint8_t *ready_inputs[3] = { non_ice_dtls_junk, non_ice_dtls_plain_hello, non_ice_dtls_app_data };
+			const switch_size_t ready_lens[3] = { sizeof(non_ice_dtls_junk), sizeof(non_ice_dtls_plain_hello),
+				sizeof(non_ice_dtls_app_data) };
+			switch_rtp_pvt_transport_snapshot_t before, after;
+
+			fst_requires_module("mod_loopback");
+			for (role = 0; role < 2; role++) {
+				fst_requires(non_ice_dtls_open(role, "0.0.0.0", NON_ICE_DTLS_ADVERTISED, NON_ICE_DTLS_PEER_PORT,
+					SWITCH_TRUE) == SWITCH_STATUS_SUCCESS);
+				non_ice_dtls_drive(role, 6000000, SWITCH_TRUE, SWITCH_FALSE, &dropped);
+				fprintf(stderr, "non-ICE lost final flight, FS %s: dropped=%d fs=%d peer=%d\n", role ? "client" : "server",
+					dropped, switch_rtp_dtls_state(restart_fixture.rtp[0], DTLS_TYPE_RTP),
+					switch_rtp_dtls_state(restart_fixture.rtp[1], DTLS_TYPE_RTP));
+				fst_check(dropped > 0);
+				fst_check(switch_rtp_dtls_state(restart_fixture.rtp[0], DTLS_TYPE_RTP) == DS_READY);
+				fst_check(switch_rtp_dtls_state(restart_fixture.rtp[1], DTLS_TYPE_RTP) == DS_READY);
+				fst_check(non_ice_dtls_destination_is_advertised(NON_ICE_DTLS_PEER_PORT));
+				fst_check(non_ice_dtls_srtp_flows(0));
+
+				fst_requires(switch_rtp_pvt_get_transport_snapshot(restart_fixture.rtp[0], IPR_RTP, &before) == SWITCH_STATUS_SUCCESS);
+				for (k = 0; k < 3; k++) {
+					for (i = 0; i < 3; i++) {
+						switch_frame_t frame = { 0 };
+
+						fst_requires(non_ice_dtls_inject(ready_inputs[i], ready_lens[i]) == SWITCH_STATUS_SUCCESS);
+						switch_sleep(2000);
+						switch_rtp_zerocopy_read_frame(restart_fixture.rtp[0], &frame, SWITCH_IO_FLAG_NOBLOCK);
+					}
+				}
+				fst_requires(switch_rtp_pvt_get_transport_snapshot(restart_fixture.rtp[0], IPR_RTP, &after) == SWITCH_STATUS_SUCCESS);
+				fst_check(switch_rtp_dtls_state(restart_fixture.rtp[0], DTLS_TYPE_RTP) == DS_READY);
+				fst_check(after.dtls_ssl == before.dtls_ssl);
+				fst_check(after.dtls_context == before.dtls_context);
+				fst_check(non_ice_dtls_destination_is_advertised(NON_ICE_DTLS_PEER_PORT));
+				fst_check(non_ice_dtls_srtp_flows(0));
+				non_ice_dtls_close();
+			}
+		}
+		FST_TEST_END()
+
+		FST_TEST_BEGIN(test_non_ice_rejected_dtls_record_is_not_kept_for_the_next_datagram)
+		{
+			/* A READY client association does not process DTLS input, so a record from a foreign tuple
+			 * is rejected. Whether the next datagram is read in the same call (queued) or the reject
+			 * ends the read, the following SRTP packet must come back intact: a record left attached
+			 * would make the read discard it. */
+			switch_rtp_pvt_receive_result_t rx;
+
+			fst_requires_module("mod_loopback");
+			fst_requires(non_ice_dtls_open(1, rx_host, rx_host, NON_ICE_DTLS_PEER_PORT, SWITCH_FALSE) == SWITCH_STATUS_SUCCESS);
+			non_ice_dtls_drive(1, 5000000, SWITCH_FALSE, SWITCH_FALSE, NULL);
+			fst_requires(switch_rtp_dtls_state(restart_fixture.rtp[0], DTLS_TYPE_RTP) == DS_READY);
+			fst_requires(switch_rtp_dtls_state(restart_fixture.rtp[1], DTLS_TYPE_RTP) == DS_READY);
+			fst_requires(non_ice_dtls_srtp_flows(1));
+
+			/* Queued: the rejected record, then SRTP from the peer, read in one call. */
+			fst_requires(non_ice_dtls_inject(non_ice_dtls_junk, sizeof(non_ice_dtls_junk)) == SWITCH_STATUS_SUCCESS);
+			fst_requires(non_ice_dtls_write(1, 0x5a) == SWITCH_STATUS_SUCCESS);
+			switch_sleep(5000);
+			fst_requires(switch_rtp_pvt_receive_once(restart_fixture.rtp[0], 200, &rx) == SWITCH_STATUS_SUCCESS);
+			fst_check(rx.rejected == 1);
+			fst_check(rx.dtls_dos_count == 1);
+			fst_check(rx.has_rtp);
+			fst_check(rx.bytes == 12 + 160);
+
+			/* The reject ends the read; the SRTP packet arrives for the next one. */
+			fst_requires(non_ice_dtls_inject(non_ice_dtls_junk, sizeof(non_ice_dtls_junk)) == SWITCH_STATUS_SUCCESS);
+			switch_sleep(5000);
+			fst_requires(switch_rtp_pvt_receive_once(restart_fixture.rtp[0], 200, &rx) == SWITCH_STATUS_SUCCESS);
+			fst_check(rx.rejected == 1);
+			fst_check(rx.dtls_dos_count == 2);
+			fst_check(rx.bytes == 0);
+			fst_requires(non_ice_dtls_write(1, 0xa5) == SWITCH_STATUS_SUCCESS);
+			fst_check(non_ice_dtls_read_srtp(0));
+			fst_check(switch_rtp_dtls_state(restart_fixture.rtp[0], DTLS_TYPE_RTP) == DS_READY);
+			non_ice_dtls_close();
 		}
 		FST_TEST_END()
 

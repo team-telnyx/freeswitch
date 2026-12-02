@@ -4,6 +4,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <test/switch_test.h>
+#include <private/switch_rtp_pvt.h>
 #include <unistd.h>
 #include "../../libs/srtp/include/srtp.h"
 
@@ -40,11 +41,18 @@ static switch_core_session_t *media_session = NULL;
 static switch_pollfd_t *media_poll = NULL;
 static payload_map_t media_map, *media_maps = &media_map;
 static switch_port_t media_port;
-static int media_fd = -1, media_fork_fd = -1;
+static int media_fd = -1, media_fork_fd = -1, media_foreign_fd = -1;
+static int media_learn_fd[2] = { -1, -1 };
+static int media_ms_ptime = 0; /* create with SWITCH_RTP_FLAG_USE_MILLISECONDS_PER_PACKET and a 20 ms ptime */
+static srtp_t media_srtp_tx = NULL; /* test-side SRTP sender; freed by media_cleanup */
 
 static void media_cleanup(void)
 {
 	if (media_session) switch_core_session_set_fork_read_frame(media_session, NULL);
+	if (media_srtp_tx) {
+		srtp_dealloc(media_srtp_tx);
+		media_srtp_tx = NULL;
+	}
 	if (media_rtp) {
 		switch_rtp_fork_deactivate(media_rtp, FORK_DIRECTION_RX);
 		switch_rtp_destroy(&media_rtp);
@@ -53,7 +61,12 @@ static void media_cleanup(void)
 	media_port = 0;
 	if (media_fd >= 0) close(media_fd);
 	if (media_fork_fd >= 0) close(media_fork_fd);
-	media_fd = media_fork_fd = -1;
+	if (media_foreign_fd >= 0) close(media_foreign_fd);
+	media_fd = media_fork_fd = media_foreign_fd = -1;
+	if (media_learn_fd[0] >= 0) close(media_learn_fd[0]);
+	if (media_learn_fd[1] >= 0) close(media_learn_fd[1]);
+	media_learn_fd[0] = media_learn_fd[1] = -1;
+	media_ms_ptime = 0;
 	media_poll = NULL;
 	if (media_pool) switch_core_destroy_memory_pool(&media_pool);
 	if (media_session) {
@@ -149,7 +162,8 @@ static switch_bool_t media_open(int timed)
 	media_fd = make_udp_sink(&peer_port);
 	if (media_fd < 0 || !(media_port = switch_rtp_request_port(rx_host))) return SWITCH_FALSE;
 	test_flags[SWITCH_RTP_FLAG_USE_TIMER] = timed;
-	media_rtp = switch_rtp_new(rx_host, media_port, tx_host, peer_port, 0, 160, 20000,
+	test_flags[SWITCH_RTP_FLAG_USE_MILLISECONDS_PER_PACKET] = media_ms_ptime;
+	media_rtp = switch_rtp_new(rx_host, media_port, tx_host, peer_port, 0, 160, media_ms_ptime ? 20 : 20000,
 		test_flags, timed ? "soft" : NULL, &error, media_pool);
 	if (!media_rtp) return SWITCH_FALSE;
 	switch_rtp_clear_flag(media_rtp, SWITCH_RTP_FLAG_PAUSE);
@@ -174,6 +188,314 @@ static switch_status_t media_read(switch_frame_t *frame, switch_io_flag_t io_fla
 	memset(frame, 0, sizeof(*frame));
 	return switch_rtp_zerocopy_read_frame(media_rtp, frame, io_flags);
 }
+
+static void media_wait_for_clock(switch_time_t since)
+{
+	int i;
+
+	/* switch_micro_time_now() follows the core runtime's tick; wait until it has moved past
+	 * since, so an unchanged timestamp means nothing stamped it. */
+	for (i = 0; i < 200 && switch_micro_time_now() <= since + 1000; i++) switch_sleep(5000);
+}
+
+static const unsigned char srtp_test_mki_id = 0x01;
+
+typedef struct {
+	switch_secure_settings_t ssec;
+	switch_crypto_key_material_t key_material;
+	srtp_master_key_t master_key;
+	srtp_master_key_t *master_keys[1];
+	switch_bool_t mki;
+} srtp_test_peer_t;
+
+/* Give media_rtp an inbound SRTP key (optionally as an MKI key) and build the peer's sending
+ * context (media_srtp_tx, freed by media_cleanup) from the same key. */
+static switch_bool_t srtp_test_peer_init(srtp_test_peer_t *peer, switch_bool_t mki)
+{
+	srtp_policy_t policy;
+	int i;
+
+	memset(peer, 0, sizeof(*peer));
+	peer->mki = mki;
+	peer->ssec.crypto_type = AES_CM_128_HMAC_SHA1_80;
+	for (i = 0; i < 30; i++) {
+		peer->ssec.remote_raw_key[i] = (unsigned char)(i * 11 + 3);
+	}
+	if (mki) {
+		memcpy(peer->key_material.raw_key, peer->ssec.remote_raw_key, 30);
+		peer->key_material.mki_id = srtp_test_mki_id;
+		peer->key_material.mki_size = 1;
+		peer->ssec.remote_key_material_next = &peer->key_material;
+		peer->ssec.remote_key_material_n = 1;
+	}
+	if (switch_rtp_add_crypto_key(media_rtp, SWITCH_RTP_CRYPTO_RECV, 1, &peer->ssec) != SWITCH_STATUS_SUCCESS) return SWITCH_FALSE;
+	if (!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_SECURE_RECV)) return SWITCH_FALSE;
+	if (!!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_SECURE_RECV_MKI) != !!mki) return SWITCH_FALSE;
+
+	memset(&policy, 0, sizeof(policy));
+	srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&policy.rtp);
+	srtp_crypto_policy_set_aes_cm_128_hmac_sha1_80(&policy.rtcp);
+	policy.ssrc.type = ssrc_any_outbound;
+	policy.window_size = 1024;
+	if (mki) {
+		peer->master_key.key = peer->ssec.remote_raw_key;
+		peer->master_key.mki_id = (unsigned char *)&srtp_test_mki_id;
+		peer->master_key.mki_size = 1;
+		peer->master_keys[0] = &peer->master_key;
+		policy.keys = peer->master_keys;
+		policy.num_master_keys = 1;
+	} else {
+		policy.key = peer->ssec.remote_raw_key;
+	}
+	if (media_srtp_tx) return SWITCH_FALSE;
+	return srtp_create(&media_srtp_tx, &policy) == srtp_err_status_ok ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+/* One 160-byte PCMU packet with sequence number seq, protected by the peer; returns its length,
+ * or 0. corrupt flips a bit of the authentication tag. */
+static int srtp_test_rtp(srtp_test_peer_t *peer, uint16_t seq, switch_bool_t corrupt, uint8_t *buf)
+{
+	int len = 172;
+
+	media_fork_packet(buf, seq);
+	if ((peer->mki ? srtp_protect_mki(media_srtp_tx, buf, &len, 1, 0) : srtp_protect(media_srtp_tx, buf, &len)) != srtp_err_status_ok) return 0;
+	if (corrupt) buf[len - 1] ^= 0x01;
+	return len;
+}
+
+/* A 32-byte receiver report, protected as SRTCP by the peer; returns its length, or 0. */
+static int srtp_test_rtcp(srtp_test_peer_t *peer, uint8_t *buf)
+{
+	const uint8_t rr[32] = { 0x81, 201, 0, 7, 0x12, 0x34, 0x56, 0x78 };
+	int len = sizeof(rr);
+
+	memcpy(buf, rr, sizeof(rr));
+	if ((peer->mki ? srtp_protect_rtcp_mki(media_srtp_tx, buf, &len, 1, 0) : srtp_protect_rtcp(media_srtp_tx, buf, &len)) != srtp_err_status_ok) return 0;
+	return len;
+}
+
+static uint32_t media_srtp_errors(void)
+{
+	uint32_t errors = UINT32_MAX;
+
+	switch_rtp_pvt_get_srtp_recv_errors(media_rtp, &errors);
+	return errors;
+}
+
+static switch_rtp_pvt_inject_dos_state_t dos_state(switch_rtp_pvt_inject_dos_category_t category)
+{
+	switch_rtp_pvt_inject_dos_state_t state;
+
+	memset(&state, 0, sizeof(state));
+	switch_rtp_pvt_get_inject_dos_state(media_rtp, category, &state);
+	return state;
+}
+
+/* Send count copies of a datagram from the foreign socket and read them all; returns the
+ * number the receive path rejected, or -1. */
+static int dos_send_foreign(const uint8_t *datagram, size_t len, int count)
+{
+	switch_rtp_pvt_receive_result_t result;
+	int sent = 0, rejected = 0;
+
+	while (sent < count) {
+		int batch = count - sent > 50 ? 50 : count - sent, i;
+
+		for (i = 0; i < batch; i++) {
+			if (!send_udp_packet(media_foreign_fd, media_port, datagram, len)) return -1;
+		}
+		sent += batch;
+		if (!media_ready() || switch_rtp_pvt_receive_once(media_rtp, 200, &result) != SWITCH_STATUS_SUCCESS) return -1;
+		rejected += (int)result.rejected;
+	}
+
+	return rejected;
+}
+
+static switch_bool_t dos_open(switch_bool_t mux)
+{
+	switch_port_t foreign_port;
+
+	if (!media_open(0)) return SWITCH_FALSE;
+	switch_rtp_set_max_missed_packets(media_rtp, 100000);
+	if (mux) {
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_RTCP_MUX);
+		if (switch_rtp_activate_rtcp(media_rtp, -1, media_port, SWITCH_TRUE) != SWITCH_STATUS_SUCCESS) return SWITCH_FALSE;
+	}
+	if (switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ)) return SWITCH_FALSE;
+	media_foreign_fd = make_udp_sink(&foreign_port);
+	return media_foreign_fd >= 0;
+}
+
+/* Learning-source tracking: a media session whose channel carries the opt-in threshold. */
+static switch_bool_t learn_open(const char *threshold)
+{
+	switch_call_cause_t cause;
+
+	if (switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) != SWITCH_STATUS_SUCCESS) {
+		return SWITCH_FALSE;
+	}
+	if (threshold) {
+		switch_channel_set_variable(switch_core_session_get_channel(media_session),
+			"rtp_packet_not_advertised_reject_threshold", threshold);
+	}
+	return dos_open(SWITCH_FALSE);
+}
+
+/* Sets (or with NULL clears) a learning setting and reads the settings again. */
+static switch_bool_t learn_reconfigure(const char *name, const char *value, switch_bool_t table_fails)
+{
+	switch_channel_set_variable(switch_core_session_get_channel(media_session), name, value);
+	return switch_rtp_pvt_auto_adj_reconfigure(media_rtp, table_fails) == SWITCH_STATUS_SUCCESS;
+}
+
+static const char *learn_host(char *buf, size_t len, uint32_t i)
+{
+	switch_snprintf(buf, len, "198.%u.%u.%u", 18 + ((i >> 16) & 1), (i >> 8) & 0xff, i & 0xff);
+	return buf;
+}
+
+static switch_rtp_pvt_auto_adj_state_t learn_state(void)
+{
+	switch_rtp_pvt_auto_adj_state_t state;
+
+	memset(&state, 0, sizeof(state));
+	switch_rtp_pvt_get_auto_adj_state(media_rtp, &state);
+	return state;
+}
+
+/* One learning-path datagram from host at now; 1 rejected, 0 admitted, -1 on error. */
+static int learn_check(const char *host, switch_time_t now)
+{
+	switch_bool_t reject = SWITCH_FALSE;
+
+	if (switch_rtp_pvt_auto_adj_check_at(media_rtp, host, now, &reject) != SWITCH_STATUS_SUCCESS) return -1;
+	return reject ? 1 : 0;
+}
+
+/* Tracks new sources at now until the table is full; returns how many distinct hosts that took,
+ * hosts numbered from first. */
+static uint32_t learn_fill(uint32_t first, switch_time_t now)
+{
+	char host[32];
+	uint32_t i;
+
+	for (i = first; i < first + 4096 && learn_state().tracked < learn_state().capacity; i++) {
+		if (learn_check(learn_host(host, sizeof(host), i), now) < 0) break;
+	}
+	return i - first;
+}
+
+static int make_udp_socket_at(const char *ip)
+{
+	struct sockaddr_in addr;
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+
+	if (fd < 0) return -1;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = inet_addr(ip);
+	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* Sends count RTP packets from fd and reads them; returns how many were rejected, or -1. */
+static int learn_send(int fd, int count, uint16_t *seq)
+{
+	switch_rtp_pvt_receive_result_t result;
+	uint8_t packet[172];
+	int i;
+
+	for (i = 0; i < count; i++) {
+		media_fork_packet(packet, (*seq)++);
+		if (!send_udp_packet(fd, media_port, packet, sizeof(packet))) return -1;
+	}
+	if (!media_ready() || switch_rtp_pvt_receive_once(media_rtp, 200, &result) != SWITCH_STATUS_SUCCESS) return -1;
+	return (int)result.rejected;
+}
+
+/* Adjustment order: one datagram from fd, then blocking reads through rtp_common_read until the
+ * socket is empty (a read can return comfort noise before it reads the socket). Fails when the
+ * datagram was not sent, never arrived, no read ran or a read failed. */
+static switch_bool_t adj_send_read(int fd, const uint8_t *datagram, size_t len)
+{
+	switch_frame_t frame;
+	int ready = 0, i;
+
+	if (!send_udp_packet(fd, media_port, datagram, len)) return SWITCH_FALSE;
+	if (!media_ready()) return SWITCH_FALSE;
+	for (i = 0; i < 8 && switch_poll(media_poll, 1, &ready, 0) == SWITCH_STATUS_SUCCESS; i++) {
+		switch_status_t status = media_read(&frame, SWITCH_IO_FLAG_NONE);
+
+		/* Audio, comfort noise, proxy and UDPTL frames read as success; a break is the break test. */
+		if (status != SWITCH_STATUS_SUCCESS && status != SWITCH_STATUS_BREAK) return SWITCH_FALSE;
+	}
+	return i > 0 && i < 8 ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+/* An RTP packet for the adjustment tests; mark sets the marker bit, pt the payload type.
+ * Timestamps advance two frames per packet, so none matches comfort noise a read generated
+ * (the read drops a packet whose timestamp it already filled). */
+static void adj_rtp_packet(uint8_t *packet, uint16_t *seq, switch_payload_t pt, switch_bool_t mark)
+{
+	uint32_t ts = htonl(16000 + (uint32_t)*seq * 320);
+
+	media_fork_packet(packet, (*seq)++);
+	memcpy(packet + 4, &ts, sizeof(ts));
+	packet[1] = (uint8_t)((mark ? 0x80 : 0) | (pt & 0x7f));
+}
+
+/* Sends count RTP packets from fd, one datagram and its reads at a time; false if any failed. */
+static switch_bool_t adj_send_rtp(int fd, int count, uint16_t *seq, switch_payload_t pt, switch_bool_t mark)
+{
+	uint8_t packet[172];
+	int i;
+
+	for (i = 0; i < count; i++) {
+		adj_rtp_packet(packet, seq, pt, mark);
+		if (!adj_send_read(fd, packet, sizeof(packet))) return SWITCH_FALSE;
+	}
+	return SWITCH_TRUE;
+}
+
+/* The first reads of a session return comfort noise; read a few packets from the remote first,
+ * so each later datagram goes through the learning step on its own read. */
+static switch_bool_t adj_open_window(uint16_t *seq)
+{
+	if (!adj_send_rtp(media_fd, 3, seq, 0, SWITCH_FALSE)) return SWITCH_FALSE;
+	switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ);
+	return SWITCH_TRUE;
+}
+
+/* Sends count UDPTL-sized datagrams (not RTP: version 0) from fd, one at a time. */
+static switch_bool_t adj_send_udptl(int fd, int count)
+{
+	uint8_t udptl[40];
+	int i;
+
+	memset(udptl, 0, sizeof(udptl));
+	udptl[0] = 0x06;
+	for (i = 0; i < count; i++) {
+		udptl[1] = (uint8_t)i;
+		if (!adj_send_read(fd, udptl, sizeof(udptl))) return SWITCH_FALSE;
+	}
+	return SWITCH_TRUE;
+}
+
+static switch_bool_t adj_target_is(const char *host)
+{
+	return !strcmp(switch_rtp_get_eff_remote_host(media_rtp), host) ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+static const uint8_t dos_unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
+static const uint8_t dos_rtcp[] = { 0x81, 201, 0, 7, 0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0,
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+static const uint8_t dos_dtls[] = { 0x16, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0 };
+static const uint8_t dos_stun[] = { 0x00, 0x01, 0, 0, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
 
 static switch_bool_t recv_rtp_pt_ts(int fd, switch_payload_t pt, uint32_t *ts, uint8_t *m, int timeout_ms)
 {
@@ -624,6 +946,27 @@ end:
 }
 
 
+/* Closes the session's socket if the reader has not finished within two seconds, so a read that
+ * never returns fails its test instead of hanging the suite. */
+typedef struct {
+	switch_rtp_t *rtp;
+	volatile int done;
+	volatile int fired;
+} read_watchdog_t;
+
+static void *SWITCH_THREAD_FUNC read_watchdog(switch_thread_t *thread, void *obj)
+{
+	read_watchdog_t *w = obj;
+	switch_time_t deadline = switch_time_now() + 2000000;
+
+	while (!w->done && switch_time_now() < deadline) switch_yield(5000);
+	if (!w->done) {
+		w->fired = 1;
+		switch_rtp_kill_socket(w->rtp);
+	}
+	return NULL;
+}
+
 static void show_event(switch_event_t *event) {
 	char *str;
 	/*print the event*/
@@ -660,7 +1003,7 @@ static switch_status_t media_arrival_next(switch_timer_t *timer)
 	return arrival_original_interface->timer_next(timer);
 }
 
-static switch_bool_t media_arrival_case(int mode, int rejects)
+static switch_bool_t media_arrival_case(int mode, int rejects, switch_bool_t foreign)
 {
 	switch_call_cause_t cause;
 	switch_port_t fork_port;
@@ -669,7 +1012,10 @@ static switch_bool_t media_arrival_case(int mode, int rejects)
 	switch_status_t status;
 	uint8_t packet[172], received[2048], processed[160];
 	const uint8_t rejected[] = {0x80, 20, 0, 7, 0, 0, 0x7d, 0, 0x55, 0x66, 0x77, 0x88};
+	const uint8_t foreign_audio[] = {0x80, 0, 0, 2, 0, 0, 0x7d, 0x40, 0x11, 0x22, 0x33, 0x44, 0x7e, 0x7e};
+	const uint8_t foreign_unknown[] = {0x7f, 0, 0, 0, 0, 0, 0, 0};
 	size_t received_len;
+	switch_port_t foreign_port;
 	int i, j;
 	switch_bool_t ok = SWITCH_FALSE;
 
@@ -677,6 +1023,7 @@ static switch_bool_t media_arrival_case(int mode, int rejects)
 		NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) != SWITCH_STATUS_SUCCESS) goto done;
 	switch_channel_set_variable(switch_core_session_get_channel(media_session), "read_codec", "PCMU");
 	if (!media_open(1)) goto done;
+	if (foreign && (media_foreign_fd = make_udp_sink(&foreign_port)) < 0) goto done;
 	media_fork_fd = make_udp_sink(&fork_port);
 	if (media_fork_fd < 0 || switch_rtp_fork_set(media_rtp, FORK_DIRECTION_RX, rx_host, fork_port,
 		0x11223344, "start", "PCMU") != SWITCH_STATUS_SUCCESS ||
@@ -692,7 +1039,11 @@ static switch_bool_t media_arrival_case(int mode, int rejects)
 	for (i = 1; i <= 4; i++) {
 		if (i == 2) {
 			for (j = 0; j < rejects; j++) {
-				if (!send_udp_packet(media_fd, media_port, rejected, sizeof(rejected))) goto done;
+				if (foreign) {
+					/* Foreign-source datagrams, one of them shaped like the next audio packet. */
+					if (!(j & 1) ? !send_udp_packet(media_foreign_fd, media_port, foreign_audio, sizeof(foreign_audio)) :
+						!send_udp_packet(media_foreign_fd, media_port, foreign_unknown, sizeof(foreign_unknown))) goto done;
+				} else if (!send_udp_packet(media_fd, media_port, rejected, sizeof(rejected))) goto done;
 			}
 			if (rejects && !media_ready()) goto done;
 			arrival_sent = SWITCH_FALSE;
@@ -2024,8 +2375,11 @@ FST_TEARDOWN_END()
 		for (mode = 0; mode < 3; mode++) {
 			for (rejects = 0; rejects <= 3; rejects += 3) {
 				snprintf(description, sizeof(description), "arrival mode=%d rejects=%d", mode, rejects);
-				fst_xcheck(media_arrival_case(mode, rejects), description);
+				fst_xcheck(media_arrival_case(mode, rejects, SWITCH_FALSE), description);
 			}
+			/* The processed fork frame survives foreign-source rejects the same way. */
+			snprintf(description, sizeof(description), "arrival mode=%d foreign rejects=3", mode);
+			fst_xcheck(media_arrival_case(mode, 3, SWITCH_TRUE), description);
 		}
 	}
 	FST_TEST_END()
@@ -2081,6 +2435,1592 @@ FST_TEARDOWN_END()
 		}
 	}
 	FST_TEST_END()
+	FST_TEST_BEGIN(test_foreign_source_rejects_share_the_read_budget)
+	{
+		/* Datagrams from a foreign source on an established, non-adjusting session are consumed
+		 * by the same bounded reject-and-reread loop as unnegotiated payload types: up to one
+		 * less than the read's reject budget are skipped inside one read, the last one ends the
+		 * read as an empty one, and the valid packet queued behind them is still delivered in
+		 * order with its payload.
+		 * Modes: 0 timerless NOBLOCK, 1 timed NOBLOCK, 2 timerless blocking, 3 timed blocking,
+		 * 4 timed blocking with a jitter buffer (the pre-read drain loop). */
+		const uint8_t dtls_record[] = { 22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x7f };
+		const uint8_t stun_like[] = { 0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42 };
+		const uint8_t unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
+		const int counts[] = { SWITCH_RTP_PVT_MAX_REJECTED_PER_READ - 1, SWITCH_RTP_PVT_MAX_REJECTED_PER_READ, SWITCH_RTP_PVT_MAX_REJECTED_PER_READ + 1 };
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_port_t foreign_port;
+		int mode, c, i, reads;
+		uint16_t seq;
+
+		for (mode = 0; mode < 5; mode++) {
+			switch_bool_t noblock = mode < 2;
+			switch_io_flag_t io = noblock ? SWITCH_IO_FLAG_NOBLOCK : SWITCH_IO_FLAG_NONE;
+
+			if (mode == 4) {
+				switch_call_cause_t cause;
+
+				/* The jitter buffer needs a session. */
+				fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+					NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+			}
+			fst_requires(media_open(mode == 1 || mode >= 3));
+			if (mode == 4) {
+				fst_requires(switch_rtp_activate_jitter_buffer(media_rtp, 1, 10, 160, 8000) == SWITCH_STATUS_SUCCESS);
+			}
+			fst_requires(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+			media_foreign_fd = make_udp_sink(&foreign_port);
+			fst_requires(media_foreign_fd >= 0);
+			seq = 1;
+
+			/* accepted first, then rejects of every kind, then accepted again */
+			media_fork_packet(packet, seq);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+
+			for (c = 0; c < (int)(sizeof(counts) / sizeof(counts[0])) + 1; c++) {
+				int count = c ? counts[c - 1] : 0;
+
+				if (c) {
+					seq++;
+					for (i = 0; i < count; i++) {
+						switch (i % 5) {
+						case 0:
+							media_fork_packet(packet, seq);
+							fst_requires(send_udp_packet(media_foreign_fd, media_port, packet, sizeof(packet)));
+							break;
+						case 1:
+							fst_requires(send_udp_packet(media_foreign_fd, media_port, dtls_record, sizeof(dtls_record)));
+							break;
+						case 2:
+							fst_requires(send_udp_packet(media_foreign_fd, media_port, stun_like, sizeof(stun_like)));
+							break;
+						case 3:
+							fst_requires(send_udp_packet(media_foreign_fd, media_port, unknown, sizeof(unknown)));
+							break;
+						default:
+							/* an unnegotiated payload type from the remote shares the budget */
+							media_fork_packet(packet, seq);
+							packet[1] = 20;
+							fst_requires(send_udp_packet(media_fd, media_port, packet, 12));
+							break;
+						}
+					}
+					media_fork_packet(packet, seq);
+					fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+				}
+				media_fork_packet(packet, seq);
+				fst_requires(media_ready());
+
+				if (noblock) {
+					if (count >= SWITCH_RTP_PVT_MAX_REJECTED_PER_READ) {
+						/* The budget ends this read empty; the valid packet stays queued. */
+						fst_check(media_read(&frame, io) == SWITCH_STATUS_BREAK);
+						fst_requires(media_ready());
+					}
+					fst_requires(media_read(&frame, io) == SWITCH_STATUS_SUCCESS);
+				} else {
+					if (count >= SWITCH_RTP_PVT_MAX_REJECTED_PER_READ && mode != 4) {
+						/* Without a jitter buffer the budget-ended read fills this packet's slot
+						 * with comfort noise, and the packet itself is then discarded as already
+						 * sent: the bounded work per read costs one frame. The stream carries on
+						 * with the next packet. */
+						seq++;
+						media_fork_packet(packet, seq);
+						fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+					}
+					/* Blocking reads may return comfort noise for an empty cycle first; the
+					 * expected packet must follow within a few reads. */
+					for (reads = 0; reads < 25; reads++) {
+						fst_requires(media_read(&frame, io) == SWITCH_STATUS_SUCCESS);
+						if (!switch_test_flag(&frame, SFF_CNG)) break;
+					}
+					fst_requires(reads < 25);
+				}
+				fst_check(!switch_test_flag(&frame, SFF_CNG) && frame.seq == seq && frame.payload == 0);
+				fst_requires(frame.datalen == 160);
+				fst_check(memcmp(frame.data, packet + 12, 160) == 0);
+			}
+
+			media_cleanup();
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_jb_fill_read_ending_in_rejects_keeps_the_next_frame)
+	{
+		/* The jitter-buffer drain before a timed read only fills the buffer. When its last read
+		 * ends empty after rejected datagrams, the buffered frame must stay for the timed read:
+		 * every remote packet comes out once, in order, with a few foreign datagrams queued behind
+		 * each one. */
+		const uint8_t unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+		uint16_t next = 0, seq;
+		int i, j, delivered = 0, gaps = 0;
+
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(media_open(1));
+		switch_rtp_set_max_missed_packets(media_rtp, 100000);
+		fst_requires(switch_rtp_activate_jitter_buffer(media_rtp, 1, 10, 160, 8000) == SWITCH_STATUS_SUCCESS);
+		media_foreign_fd = make_udp_sink(&foreign_port);
+		fst_requires(media_foreign_fd >= 0);
+
+		for (i = 0, seq = 1; i < 60; i++) {
+			media_fork_packet(packet, seq++);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+			for (j = 0; j < 3; j++) fst_requires(send_udp_packet(media_foreign_fd, media_port, unknown, sizeof(unknown)));
+			fst_requires(media_read(&frame, SWITCH_IO_FLAG_NONE) == SWITCH_STATUS_SUCCESS);
+			if (switch_test_flag(&frame, SFF_CNG) || switch_test_flag(&frame, SFF_PLC) || frame.datalen != 160) continue;
+			if (next && frame.seq != next) gaps++;
+			next = (uint16_t)(frame.seq + 1);
+			delivered++;
+		}
+		/* The jitter buffer holds a frame or two back; everything else comes out. */
+		fst_check(delivered >= 55);
+		fst_check_int_equals(gaps, 0);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_exhausted_reject_budget_ends_the_read)
+	{
+		/* One public read rejects at most a budget's worth of datagrams in all its receive steps
+		 * together (the jitter-buffer drain and the main read), then reads nothing more from
+		 * the socket and does not wait: the rest stays queued, and the next reads take it. Timed, with and without a jitter buffer; the jitter
+		 * buffer is underfilled, so its read would otherwise wait for data. */
+		const int queued = SWITCH_RTP_PVT_MAX_REJECTED_PER_READ + 44;
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+		uint32_t before, after;
+		switch_time_t started;
+		int jb, i, reads, got;
+
+		for (jb = 0; jb < 2; jb++) {
+			fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+				NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+			fst_requires(media_open(1));
+			switch_rtp_set_max_missed_packets(media_rtp, 100000);
+			if (jb) {
+				fst_requires(switch_rtp_activate_jitter_buffer(media_rtp, 3, 10, 160, 8000) == SWITCH_STATUS_SUCCESS);
+			}
+			media_foreign_fd = make_udp_sink(&foreign_port);
+			fst_requires(media_foreign_fd >= 0);
+			/* One valid packet first, read: the jitter buffer now holds less than it needs. */
+			media_fork_packet(packet, 1);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+			fst_requires(media_ready());
+			media_read(&frame, SWITCH_IO_FLAG_NONE);
+
+			media_fork_packet(packet, 40000);
+			for (i = 0; i < queued; i++) fst_requires(send_udp_packet(media_foreign_fd, media_port, packet, sizeof(packet)));
+			media_fork_packet(packet, 2);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+			fst_requires(media_ready());
+
+			fst_requires(switch_rtp_pvt_get_rejected_total(media_rtp, &before) == SWITCH_STATUS_SUCCESS);
+			started = switch_time_now();
+			media_read(&frame, SWITCH_IO_FLAG_NONE);
+			fst_requires(switch_rtp_pvt_get_rejected_total(media_rtp, &after) == SWITCH_STATUS_SUCCESS);
+			fst_check_int_equals(after - before, SWITCH_RTP_PVT_MAX_REJECTED_PER_READ);
+			/* No wait after the budget: one timer interval and some slack, not a retry series. */
+			fst_check(switch_time_now() - started < 100000);
+			fst_check(!(frame.seq == 2 && frame.datalen == 160 && !switch_test_flag(&frame, SFF_CNG)));
+
+			/* The next reads take the rest, the valid packet included: by then its slot has been
+			 * played out, so it may be dropped as late, but nothing stays in the socket. */
+			for (reads = 0, got = 1; reads < 5 && got; reads++) {
+				int ready = 0;
+
+				media_read(&frame, SWITCH_IO_FLAG_NONE);
+				got = switch_poll(media_poll, 1, &ready, 0) == SWITCH_STATUS_SUCCESS;
+			}
+			fst_check(!got);
+			fst_requires(switch_rtp_pvt_get_rejected_total(media_rtp, &after) == SWITCH_STATUS_SUCCESS);
+			fst_check_int_equals(after - before, queued);
+			media_cleanup();
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_exhausted_reject_budget_ends_a_datawait_read)
+	{
+		/* Calls wait for data (DATAWAIT): a read that came back empty goes round again. Once
+		 * the read has used its reject budget it must return instead, and not keep finding
+		 * the socket readable while it takes nothing from it. Timerless, timed, and timed with
+		 * a jitter buffer; the next reads take what is left. */
+		const int queued = SWITCH_RTP_PVT_MAX_REJECTED_PER_READ + 44;
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+		switch_thread_t *thread;
+		switch_threadattr_t *attr;
+		switch_status_t status;
+		read_watchdog_t w;
+		uint32_t before, after;
+		switch_time_t started;
+		int mode, i, reads, ready;
+
+		for (mode = 0; mode < 3; mode++) {
+			fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+				NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+			fst_requires(media_open(mode > 0));
+			switch_rtp_set_max_missed_packets(media_rtp, 100000);
+			switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_DATAWAIT);
+			if (mode == 2) {
+				fst_requires(switch_rtp_activate_jitter_buffer(media_rtp, 3, 10, 160, 8000) == SWITCH_STATUS_SUCCESS);
+			}
+			media_foreign_fd = make_udp_sink(&foreign_port);
+			fst_requires(media_foreign_fd >= 0);
+			media_fork_packet(packet, 1);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+			fst_requires(media_ready());
+			media_read(&frame, SWITCH_IO_FLAG_NONE);
+
+			media_fork_packet(packet, 40000);
+			for (i = 0; i < queued; i++) fst_requires(send_udp_packet(media_foreign_fd, media_port, packet, sizeof(packet)));
+			media_fork_packet(packet, 2);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+			fst_requires(media_ready());
+
+			memset(&w, 0, sizeof(w));
+			w.rtp = media_rtp;
+			switch_threadattr_create(&attr, media_pool);
+			switch_thread_create(&thread, attr, read_watchdog, &w, media_pool);
+			fst_requires(switch_rtp_pvt_get_rejected_total(media_rtp, &before) == SWITCH_STATUS_SUCCESS);
+			started = switch_time_now();
+			media_read(&frame, SWITCH_IO_FLAG_NONE);
+			fst_check(!w.fired);
+			fst_check(switch_time_now() - started < 100000);
+			fst_requires(switch_rtp_pvt_get_rejected_total(media_rtp, &after) == SWITCH_STATUS_SUCCESS);
+			fst_check_int_equals(after - before, SWITCH_RTP_PVT_MAX_REJECTED_PER_READ);
+
+			/* Take the rest without blocking: a DATAWAIT read on an empty socket waits for data. */
+			for (reads = 0, ready = 1; !w.fired && reads < 5 && ready; reads++) {
+				int fdr = 0;
+
+				media_read(&frame, SWITCH_IO_FLAG_NOBLOCK);
+				ready = switch_poll(media_poll, 1, &fdr, 0) == SWITCH_STATUS_SUCCESS;
+			}
+			w.done = 1;
+			switch_thread_join(&status, thread);
+			fst_check(!w.fired);
+			fst_check(!ready);
+			fst_requires(switch_rtp_pvt_get_rejected_total(media_rtp, &after) == SWITCH_STATUS_SUCCESS);
+			fst_check_int_equals(after - before, queued);
+			media_cleanup();
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_rejected_sources_do_not_refresh_media_liveness)
+	{
+		/* Media liveness (last_media, missed_count) follows admitted datagrams only: rejected
+		 * foreign RTP, RTCP, STUN, DTLS and unknown datagrams must neither refresh the media
+		 * timer nor clear the missed-packet count, while accepted RTP and muxed RTCP from the
+		 * remote still do. */
+		const uint8_t dtls_record[] = { 22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x7f };
+		const uint8_t stun_like[] = { 0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42 };
+		const uint8_t unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
+		uint8_t rr[32] = { 0x81, 201, 0, 7, 0x12, 0x34, 0x56, 0x78 };
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_rtp_pvt_receive_result_t result;
+		switch_time_t last_media, before;
+		uint32_t missed, missed_before;
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(media_open(0));
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_RTCP_MUX);
+		fst_requires(switch_rtp_activate_rtcp(media_rtp, -1, media_port, SWITCH_TRUE) == SWITCH_STATUS_SUCCESS);
+		switch_rtp_set_media_timeout(media_rtp, 60000);
+		switch_rtp_set_max_missed_packets(media_rtp, 100000);
+		fst_requires(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+		media_foreign_fd = make_udp_sink(&foreign_port);
+		fst_requires(media_foreign_fd >= 0);
+
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &before, &missed_before) == SWITCH_STATUS_SUCCESS);
+		fst_requires(before > 0);
+		media_wait_for_clock(before);
+		fst_requires(switch_micro_time_now() > before);
+
+		media_fork_packet(packet, 1);
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, packet, sizeof(packet)));
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, rr, sizeof(rr)));
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, dtls_record, sizeof(dtls_record)));
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, stun_like, sizeof(stun_like)));
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, unknown, sizeof(unknown)));
+		fst_requires(media_ready());
+		fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+		fst_check(result.rejected == 5);
+		fst_check(result.bytes == 0);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(last_media == before);
+
+		/* Accepted RTP from the remote refreshes the timer. */
+		fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+		fst_requires(media_ready());
+		fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+		fst_check(result.rejected == 0 && result.has_rtp);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(last_media > before);
+
+		/* Accepted muxed RTCP from the remote is still activity. */
+		before = last_media;
+		media_wait_for_clock(before);
+		fst_requires(send_udp_packet(media_fd, media_port, rr, sizeof(rr)));
+		fst_requires(media_ready());
+		fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+		fst_check(result.rejected == 0 && result.has_rtcp);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(last_media > before);
+
+		/* RTP from the remote that a payload check then discards is still activity. */
+		before = last_media;
+		media_wait_for_clock(before);
+		media_fork_packet(packet, 2);
+		packet[1] = 20;
+		fst_requires(send_udp_packet(media_fd, media_port, packet, 12));
+		fst_requires(media_ready());
+		switch_rtp_pvt_receive_once(media_rtp, 200, &result);
+		fst_check(result.bytes == 0);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(last_media > before);
+		media_cleanup();
+
+		/* Missed packets (no media timeout set): a timed read that only rejects counts as a
+		 * miss, and only accepted RTP clears the count. */
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(media_open(1));
+		switch_rtp_set_max_missed_packets(media_rtp, 100000);
+		media_foreign_fd = make_udp_sink(&foreign_port);
+		fst_requires(media_foreign_fd >= 0);
+		media_read(&frame, SWITCH_IO_FLAG_NONE);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed_before) == SWITCH_STATUS_SUCCESS);
+		media_fork_packet(packet, 1);
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, packet, sizeof(packet)));
+		fst_requires(media_ready());
+		media_read(&frame, SWITCH_IO_FLAG_NONE);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(missed > missed_before);
+		fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+		fst_requires(media_ready());
+		media_read(&frame, SWITCH_IO_FLAG_NONE);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(missed == 0);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_audio_dropped_during_dtmf_still_refreshes_media_liveness)
+	{
+		/* With the RFC 2833 workaround on, audio from the remote that arrives during an active
+		 * DTMF event is dropped after source admission. It is still media activity. */
+		uint8_t dtmf[16] = { 0x80, 101, 0, 1, 0, 0, 0x3e, 0x80, 0x11, 0x22, 0x33, 0x44, 1, 0x0a, 0, 0xa0 };
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_time_t last_media, before;
+		uint32_t missed;
+		switch_call_cause_t cause;
+
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(media_open(1));
+		switch_rtp_set_telephony_recv_event(media_rtp, 101);
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_IGNORE_RTP_DURING_DTMF);
+		switch_rtp_set_media_timeout(media_rtp, 60000);
+		switch_rtp_set_max_missed_packets(media_rtp, 100000);
+
+		/* DTMF start (event 1, no end bit) at ts 16000 */
+		fst_requires(send_udp_packet(media_fd, media_port, dtmf, sizeof(dtmf)));
+		fst_requires(media_ready());
+		media_read(&frame, SWITCH_IO_FLAG_NONE);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &before, &missed) == SWITCH_STATUS_SUCCESS);
+		media_wait_for_clock(before);
+		fst_requires(switch_micro_time_now() > before);
+
+		/* audio 40 ms into the event: dropped by the workaround */
+		media_fork_packet(packet, 2);
+		fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+		fst_requires(media_ready());
+		media_read(&frame, SWITCH_IO_FLAG_NONE);
+		fst_check(!(frame.seq == 2 && frame.datalen == 160));
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(last_media > before);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_flushed_foreign_datagrams_do_not_refresh_media_liveness)
+	{
+		/* A flush drains the socket without source admission. Foreign datagrams it drains must
+		 * not refresh the media timer: send more than one read's reject budget, so the read
+		 * rejects a budget's worth and the flush drains the rest. */
+		const uint8_t unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_time_t last_media, before;
+		uint32_t missed;
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+		int i;
+
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(media_open(1));
+		switch_rtp_set_media_timeout(media_rtp, 60000);
+		switch_rtp_set_max_missed_packets(media_rtp, 100000);
+		media_foreign_fd = make_udp_sink(&foreign_port);
+		fst_requires(media_foreign_fd >= 0);
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &before, &missed) == SWITCH_STATUS_SUCCESS);
+		media_wait_for_clock(before);
+		fst_requires(switch_micro_time_now() > before);
+
+		media_fork_packet(packet, 1);
+		for (i = 0; i < SWITCH_RTP_PVT_MAX_REJECTED_PER_READ + 10; i++) {
+			fst_requires(send_udp_packet(media_foreign_fd, media_port, i & 1 ? unknown : packet,
+				i & 1 ? sizeof(unknown) : sizeof(packet)));
+		}
+		fst_requires(media_ready());
+		switch_rtp_flush(media_rtp);
+		media_read(&frame, SWITCH_IO_FLAG_NONE);
+		fst_check(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_FLUSH));
+		fst_requires(switch_rtp_pvt_get_media_liveness(media_rtp, &last_media, &missed) == SWITCH_STATUS_SUCCESS);
+		fst_check(last_media == before);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_media_timeout_fires_during_sustained_rejection)
+	{
+		/* A call whose only inbound traffic is rejected foreign RTP must still reach its media
+		 * timeout. Control: the same reads with RTP from the remote do not time out. */
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+		switch_time_t start;
+		int legit, reads;
+
+		for (legit = 0; legit < 2; legit++) {
+			switch_channel_t *channel;
+			switch_bool_t timed_out = SWITCH_FALSE;
+
+			fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+				NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+			channel = switch_core_session_get_channel(media_session);
+			fst_requires(media_open(1));
+			switch_rtp_set_media_timeout(media_rtp, 200);
+			switch_rtp_set_max_missed_packets(media_rtp, 100000);
+			media_foreign_fd = make_udp_sink(&foreign_port);
+			fst_requires(media_foreign_fd >= 0);
+
+			start = switch_micro_time_now();
+			for (reads = 0; reads < 50 && !timed_out; reads++) {
+				media_fork_packet(packet, (uint16_t)(reads + 1));
+				fst_requires(send_udp_packet(legit ? media_fd : media_foreign_fd, media_port, packet, sizeof(packet)));
+				fst_requires(media_ready());
+				media_read(&frame, SWITCH_IO_FLAG_NONE);
+				timed_out = switch_channel_get_cause(channel) == SWITCH_CAUSE_MEDIA_TIMEOUT;
+			}
+			if (legit) {
+				fst_check(!timed_out);
+				fst_check(reads == 50);
+			} else {
+				fst_check(timed_out);
+				fst_check(switch_micro_time_now() - start >= 200000);
+			}
+			media_cleanup();
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_foreign_srtp_never_reaches_unprotect)
+	{
+		/* SRTP from a rejected foreign source must never reach unprotect: it must not count as an
+		 * SRTP error (nor end the call under hangup-on-error), must not take a replay-window slot
+		 * of a packet the remote later sends, and must not reset the error count of the remote's
+		 * own failures. Corrupt SRTP from the remote still counts and still ends the call. Run
+		 * with plain keys and with MKI. */
+		switch_rtp_pvt_receive_result_t result;
+		srtp_test_peer_t peer;
+		switch_channel_t *channel;
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+		uint8_t buf[256];
+		int mki, i, batch, len;
+		uint32_t rejected;
+
+		for (mki = 0; mki < 2; mki++) {
+			fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+				NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+			channel = switch_core_session_get_channel(media_session);
+			/* Timed, as calls run: on a timerless (blocking) session a failed unprotect from the
+			 * remote waits in recvfrom for the next datagram. */
+			fst_requires(media_open(1));
+			switch_rtp_set_max_missed_packets(media_rtp, 100000);
+			switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_SRTP_HANGUP_ON_ERROR);
+			fst_requires(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+			fst_requires(srtp_test_peer_init(&peer, mki));
+			media_foreign_fd = make_udp_sink(&foreign_port);
+			fst_requires(media_foreign_fd >= 0);
+
+			/* Valid SRTP from the remote decrypts: the oracle sees the plaintext length. */
+			fst_requires((len = srtp_test_rtp(&peer, 1, SWITCH_FALSE, buf)) > 172);
+			fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.rejected == 0 && result.has_rtp && result.bytes == 172);
+			fst_check(media_srtp_errors() == 0);
+
+			/* More foreign corrupt SRTP than the hangup limit: no error counted, call up. */
+			rejected = 0;
+			for (batch = 0; batch < 11; batch++) {
+				for (i = 0; i < 10; i++) {
+					fst_requires((len = srtp_test_rtp(&peer, (uint16_t)(100 + batch * 10 + i), SWITCH_TRUE, buf)) > 0);
+					fst_requires(send_udp_packet(media_foreign_fd, media_port, buf, len));
+				}
+				fst_requires(media_ready());
+				fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+				rejected += result.rejected;
+			}
+			fst_check(rejected == 110);
+			fst_check(media_srtp_errors() == 0);
+			fst_check(switch_channel_up(channel));
+
+			/* A foreign copy of a valid packet is rejected before unprotect, so the remote's own
+			 * copy still decrypts afterwards. */
+			fst_requires((len = srtp_test_rtp(&peer, 2, SWITCH_FALSE, buf)) > 172);
+			fst_requires(send_udp_packet(media_foreign_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.rejected == 1 && result.bytes == 0);
+			fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.rejected == 0 && result.bytes == 172);
+			fst_check(media_srtp_errors() == 0);
+
+			/* Control: replay protection is live, so a second copy from the remote fails and counts. */
+			fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.bytes == 0);
+			fst_check(media_srtp_errors() == 1);
+			fst_requires((len = srtp_test_rtp(&peer, 3, SWITCH_FALSE, buf)) > 172);
+			fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.bytes == 172);
+			fst_check(media_srtp_errors() == 0);
+
+			/* 99 corrupt packets from the remote count; a valid foreign packet does not reset the
+			 * count, and the remote's 100th failure ends the call. */
+			for (batch = 0; batch < 11; batch++) {
+				for (i = 0; i < 9; i++) {
+					fst_requires((len = srtp_test_rtp(&peer, (uint16_t)(300 + batch * 9 + i), SWITCH_TRUE, buf)) > 0);
+					fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+				}
+				fst_requires(media_ready());
+				fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			}
+			fst_check(media_srtp_errors() == 99);
+			fst_check(switch_channel_up(channel));
+			fst_requires((len = srtp_test_rtp(&peer, 500, SWITCH_FALSE, buf)) > 172);
+			fst_requires(send_udp_packet(media_foreign_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.rejected == 1);
+			fst_check(media_srtp_errors() == 99);
+			fst_requires((len = srtp_test_rtp(&peer, 501, SWITCH_TRUE, buf)) > 0);
+			fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			switch_rtp_pvt_receive_once(media_rtp, 200, &result);
+			fst_check(media_srtp_errors() == 100);
+			fst_check(switch_channel_get_cause(channel) == SWITCH_CAUSE_SRTP_READ_ERROR);
+
+			media_cleanup();
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_foreign_srtcp_never_reaches_unprotect)
+	{
+		/* Muxed SRTCP from a rejected foreign source must never reach unprotect: a foreign copy
+		 * of a valid packet must not take the replay-window slot of the remote's own copy. Run
+		 * with plain keys and with MKI. */
+		switch_rtp_pvt_receive_result_t result;
+		srtp_test_peer_t peer;
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+		uint8_t buf[256];
+		int mki, len;
+
+		for (mki = 0; mki < 2; mki++) {
+			fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+				NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+			fst_requires(media_open(0));
+			switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_RTCP_MUX);
+			fst_requires(switch_rtp_activate_rtcp(media_rtp, -1, media_port, SWITCH_TRUE) == SWITCH_STATUS_SUCCESS);
+			switch_rtp_set_max_missed_packets(media_rtp, 100000);
+			fst_requires(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+			fst_requires(srtp_test_peer_init(&peer, mki));
+			media_foreign_fd = make_udp_sink(&foreign_port);
+			fst_requires(media_foreign_fd >= 0);
+
+			fst_requires((len = srtp_test_rtcp(&peer, buf)) > 32);
+			fst_requires(send_udp_packet(media_foreign_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.rejected == 1 && result.bytes == 0);
+
+			fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.rejected == 0 && result.has_rtcp && result.bytes == 32);
+
+			/* Control: a second copy from the remote fails the replay check, so unprotect leaves
+			 * the packet at its protected length. */
+			fst_requires(send_udp_packet(media_fd, media_port, buf, len));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.has_rtcp && result.bytes == (switch_size_t)len);
+			fst_check(media_srtp_errors() == 0);
+
+			media_cleanup();
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_inject_dos_accepted_media_skips_maintenance)
+	{
+		/* Ordinary media with no rejected traffic does no rate maintenance (no clock read, no
+		 * window work); a rejected datagram opens it for the reads that follow. */
+		switch_rtp_pvt_receive_result_t result;
+		switch_rtp_pvt_inject_dos_state_t state;
+		uint8_t packet[172];
+		uint32_t runs;
+		uint16_t seq;
+
+		fst_requires(dos_open(SWITCH_FALSE));
+		runs = dos_state(SWITCH_RTP_PVT_INJECT_DOS_RTP).maintenance_runs;
+		for (seq = 1; seq <= 50; seq++) {
+			media_fork_packet(packet, seq);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+			fst_requires(media_ready());
+			fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+			fst_check(result.bytes == sizeof(packet) && result.rejected == 0);
+		}
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_RTP);
+		fst_check(state.maintenance_runs == runs);
+		fst_check(!state.maintain && state.count == 0 && state.window_start == 0);
+
+		/* Control: one foreign packet runs maintenance in its own read and in the next one. */
+		media_fork_packet(packet, 51);
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, packet, sizeof(packet)));
+		fst_requires(media_ready());
+		fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+		fst_check(result.rejected == 1);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_RTP);
+		fst_check(state.maintenance_runs == runs + 1);
+		fst_check(state.maintain && state.count == 1 && state.window_start != 0);
+		fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+		fst_requires(media_ready());
+		fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+		fst_check(result.bytes == sizeof(packet) && result.rejected == 0);
+		fst_check(dos_state(SWITCH_RTP_PVT_INJECT_DOS_RTP).maintenance_runs == runs + 2);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_inject_dos_reject_only_traffic_windows_and_alerts)
+	{
+		/* With nothing but rejected traffic, the receive path still opens the one-second window
+		 * and raises the alert; the window closes on the second boundary, not before; a quiet
+		 * window clears the rate and then maintenance stops. The receive path's maintenance
+		 * clock is pinned, so scheduling delay cannot cross a boundary. */
+		switch_rtp_pvt_inject_dos_state_t state;
+		switch_time_t opened, alerted;
+		uint32_t runs;
+
+		fst_requires(dos_open(SWITCH_FALSE));
+		opened = switch_micro_time_now();
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, opened) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_send_foreign(dos_unknown, sizeof(dos_unknown), 260) == 260);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == 260 && state.pps == 260 && state.first_window);
+		fst_check(state.window_start == opened);
+		fst_check(state.last_alert == opened);
+		alerted = opened;
+		fst_check(dos_state(SWITCH_RTP_PVT_INJECT_DOS_RTP).count == 0);
+
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, opened + 999999) == SWITCH_STATUS_SUCCESS);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == 260 && state.first_window && state.window_start == opened);
+		fst_check(state.last_alert == alerted);
+
+		/* Second boundary: the window closes, and the alert repeats one second after the last. */
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, alerted + 1000000) == SWITCH_STATUS_SUCCESS);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == 0 && state.pps == 260 && !state.first_window);
+		fst_check(state.window_start == alerted + 1000000);
+		fst_check(state.last_alert == alerted + 1000000);
+
+		/* Within the rate limit: no second alert for the same second. */
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, alerted + 1999999) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN).last_alert == alerted + 1000000);
+
+		/* A quiet window clears the rate; the next pass finds every category idle. */
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, alerted + 2000000) == SWITCH_STATUS_SUCCESS);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == 0 && state.pps == 0 && state.maintain);
+		fst_check(state.last_alert == alerted + 1000000);
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, alerted + 2000001) == SWITCH_STATUS_SUCCESS);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(!state.maintain && state.window_start == 0);
+		runs = state.maintenance_runs;
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, alerted + 3000000) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN).maintenance_runs == runs);
+
+		/* The next rejected datagram starts a new first window. */
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, opened + 5000000) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_send_foreign(dos_unknown, sizeof(dos_unknown), 1) == 1);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == 1 && state.pps == 1 && state.first_window && state.maintain);
+		fst_check(state.window_start == opened + 5000000);
+		fst_check(state.last_alert == alerted + 1000000);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_inject_dos_category_alert_thresholds)
+	{
+		/* Each category raises its alert only above its own threshold. */
+		static const struct {
+			switch_rtp_pvt_inject_dos_category_t category;
+			const uint8_t *datagram;
+			size_t len;
+			uint32_t threshold;
+		} cases[] = {
+			{ SWITCH_RTP_PVT_INJECT_DOS_RTP, NULL, 172, 40000 },
+			{ SWITCH_RTP_PVT_INJECT_DOS_RTCP, dos_rtcp, sizeof(dos_rtcp), 250 },
+			{ SWITCH_RTP_PVT_INJECT_DOS_DTLS, dos_dtls, sizeof(dos_dtls), 250 },
+			{ SWITCH_RTP_PVT_INJECT_DOS_STUN, dos_stun, sizeof(dos_stun), 250 },
+			{ SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN, dos_unknown, sizeof(dos_unknown), 250 }
+		};
+		switch_rtp_pvt_inject_dos_state_t state;
+		uint8_t packet[172];
+		size_t i;
+
+		fst_requires(dos_open(SWITCH_TRUE));
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, switch_micro_time_now()) == SWITCH_STATUS_SUCCESS);
+		media_fork_packet(packet, 7);
+		for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+			const uint8_t *datagram = cases[i].datagram ? cases[i].datagram : packet;
+			switch_time_t opened;
+
+			fst_check(dos_send_foreign(datagram, cases[i].len, 1) == 1);
+			state = dos_state(cases[i].category);
+			fst_check(state.count == 1 && state.first_window && state.last_alert == 0);
+			opened = state.window_start;
+			fst_requires(opened != 0);
+
+			fst_requires(switch_rtp_pvt_set_inject_dos_count(media_rtp, cases[i].category, cases[i].threshold) == SWITCH_STATUS_SUCCESS);
+			fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, opened + 1) == SWITCH_STATUS_SUCCESS);
+			state = dos_state(cases[i].category);
+			fst_check(state.pps == cases[i].threshold && state.last_alert == 0);
+
+			fst_requires(switch_rtp_pvt_set_inject_dos_count(media_rtp, cases[i].category, cases[i].threshold + 1) == SWITCH_STATUS_SUCCESS);
+			fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, opened + 2) == SWITCH_STATUS_SUCCESS);
+			state = dos_state(cases[i].category);
+			fst_check(state.pps == cases[i].threshold + 1 && state.last_alert == opened + 2);
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_inject_dos_maintained_when_receive_retries_run_out)
+	{
+		/* A read that counts a rejected datagram and then runs out of retries (here on audio
+		 * dropped during an active DTMF event) still services the counters before it returns. */
+		uint8_t dtmf[16] = { 0x80, 101, 0, 1, 0, 0, 0x3e, 0x80, 0x11, 0x22, 0x33, 0x44, 1, 0x0a, 0, 0xa0 };
+		switch_rtp_pvt_receive_result_t result;
+		switch_rtp_pvt_inject_dos_state_t state;
+		switch_call_cause_t cause;
+		switch_port_t foreign_port;
+		switch_time_t pinned;
+		switch_frame_t frame;
+		uint8_t packet[172];
+		uint32_t runs;
+		uint16_t seq;
+
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(media_open(1));
+		switch_rtp_set_telephony_recv_event(media_rtp, 101);
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_IGNORE_RTP_DURING_DTMF);
+		switch_rtp_set_max_missed_packets(media_rtp, 100000);
+		media_foreign_fd = make_udp_sink(&foreign_port);
+		fst_requires(media_foreign_fd >= 0);
+		pinned = switch_micro_time_now();
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, pinned) == SWITCH_STATUS_SUCCESS);
+
+		/* DTMF start (event 1, no end bit) at ts 16000 */
+		fst_requires(send_udp_packet(media_fd, media_port, dtmf, sizeof(dtmf)));
+		fst_requires(media_ready());
+		media_read(&frame, SWITCH_IO_FLAG_NONE);
+		runs = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN).maintenance_runs;
+
+		/* One reject, then 20 audio packets dropped during the event: the read retries 20
+		 * times and gives up. */
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, dos_unknown, sizeof(dos_unknown)));
+		for (seq = 2; seq < 22; seq++) {
+			media_fork_packet(packet, seq);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+		}
+		fst_requires(media_ready());
+		fst_requires(switch_rtp_pvt_receive_once(media_rtp, 200, &result) == SWITCH_STATUS_SUCCESS);
+		fst_check(result.status == SWITCH_STATUS_BREAK);
+		fst_check(result.rejected == 1);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == 1 && state.first_window);
+		fst_check(state.window_start == pinned);
+		fst_check(state.maintenance_runs == runs + 1);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_inject_dos_counter_saturates)
+	{
+		switch_rtp_pvt_inject_dos_state_t state;
+
+		fst_requires(dos_open(SWITCH_FALSE));
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, switch_micro_time_now()) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_send_foreign(dos_unknown, sizeof(dos_unknown), 1) == 1);
+		fst_requires(switch_rtp_pvt_set_inject_dos_count(media_rtp, SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN, UINT32_MAX - 1) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_send_foreign(dos_unknown, sizeof(dos_unknown), 3) == 3);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == UINT32_MAX && state.pps == UINT32_MAX && state.first_window);
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, state.window_start + 1000000) == SWITCH_STATUS_SUCCESS);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN);
+		fst_check(state.count == 0 && state.pps == UINT32_MAX && !state.first_window);
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_inject_dos_unknown_stun_rate_follows_its_window)
+	{
+		/* With ICE, STUN from a tuple not on the candidate list is admitted while its rate is
+		 * under 500 per second. Within the first window the rate follows the count; a full
+		 * window's rate keeps throttling for the next window only. */
+		static ice_t ice_params;
+		switch_rtp_pvt_inject_dos_state_t state;
+		switch_call_cause_t cause;
+		switch_time_t opened;
+
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(dos_open(SWITCH_FALSE));
+		memset(&ice_params, 0, sizeof(ice_params));
+		ice_params.cand_idx[IPR_RTP] = 1;
+		ice_params.cands[0][IPR_RTP].component_id = 1;
+		ice_params.cands[0][IPR_RTP].transport = (char *)"udp";
+		ice_params.cands[0][IPR_RTP].priority = 2000000000U;
+		ice_params.cands[0][IPR_RTP].con_addr = (char *)tx_host;
+		ice_params.cands[0][IPR_RTP].con_port = 9;
+		ice_params.cands[0][IPR_RTP].cand_type = (char *)"host";
+		ice_params.cands[0][IPR_RTP].ready = 1;
+		fst_requires(switch_rtp_activate_ice(media_rtp, "localUfrag", "remoteUfrag", "test-local-ice-password",
+			"test-remote-ice-password", IPR_RTP, ICE_VANILLA, &ice_params) == SWITCH_STATUS_SUCCESS);
+
+		opened = switch_micro_time_now();
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, opened) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_send_foreign(dos_stun, sizeof(dos_stun), 520) == 21);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_STUN);
+		fst_check(state.count == 520 && state.pps == 520 && state.first_window);
+		fst_check(state.window_start == opened);
+
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, opened + 1000000) == SWITCH_STATUS_SUCCESS);
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, opened + 1000000) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_send_foreign(dos_stun, sizeof(dos_stun), 1) == 1);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_STUN);
+		fst_check(state.count == 1 && state.pps == 520 && !state.first_window);
+
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, opened + 2000000) == SWITCH_STATUS_SUCCESS);
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, opened + 2000000) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_send_foreign(dos_stun, sizeof(dos_stun), 1) == 0);
+		state = dos_state(SWITCH_RTP_PVT_INJECT_DOS_STUN);
+		fst_check(state.count == 1 && state.pps == 1);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_sources_allocated_at_creation_when_enabled)
+	{
+		/* The table exists only when the opt-in threshold is valid at creation; with it off the
+		 * learning check is not reachable. */
+		switch_rtp_pvt_auto_adj_state_t state;
+		switch_bool_t reject;
+
+		fst_requires(learn_open(NULL));
+		state = learn_state();
+		fst_check(!state.available && state.tracked == 0);
+		fst_check(switch_rtp_pvt_auto_adj_check_at(media_rtp, "198.18.0.1", 1000000, &reject) == SWITCH_STATUS_FALSE);
+		media_cleanup();
+
+		fst_requires(learn_open("4"));
+		fst_check(!learn_state().available);
+		media_cleanup();
+
+		fst_requires(learn_open("5"));
+		state = learn_state();
+		fst_check(state.available && state.tracked == 0 && state.untracked == 0 && state.tombstones == 0);
+		fst_check(state.capacity == 256 && state.slots == 1024 && state.probes == 8 && state.expire_per_step == 8);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_sources_full_table_rejects_new_and_keeps_counters)
+	{
+		/* At capacity a new source is rejected and counted as untracked; no tracked source is
+		 * evicted, and tracked sources keep counting against the threshold. */
+		const switch_time_t t0 = 1000000000;
+		switch_rtp_pvt_auto_adj_state_t state;
+		uint32_t used;
+		char host[32], first[32];
+		int pppt = 0, i;
+
+		fst_requires(learn_open("5"));
+		used = learn_fill(0, t0);
+		state = learn_state();
+		fst_check(state.tracked == state.capacity);
+		/* Probe exhaustion below capacity is rare at this load. */
+		fst_check(used - state.capacity == state.untracked && state.untracked < 8);
+
+		fst_check(learn_check(learn_host(host, sizeof(host), 100000), t0) == 1);
+		state = learn_state();
+		fst_check(state.tracked == state.capacity && state.untracked == used - state.capacity + 1);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, host, NULL, NULL) == SWITCH_STATUS_NOTFOUND);
+
+		/* The first host tracked is still there and still counted: rejected from the fifth packet
+		 * in one ptime, as before. */
+		for (i = 0; i < (int)used; i++) {
+			if (switch_rtp_pvt_get_auto_adj_source(media_rtp, learn_host(first, sizeof(first), i), NULL, NULL) == SWITCH_STATUS_SUCCESS) break;
+		}
+		fst_requires(i < (int)used);
+		fst_check(learn_check(first, t0) == 0);
+		fst_check(learn_check(first, t0) == 0);
+		fst_check(learn_check(first, t0) == 0);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, first, &pppt, NULL) == SWITCH_STATUS_SUCCESS && pppt == 4);
+		fst_check(learn_check(first, t0) == 1);
+		fst_check(learn_state().tracked == learn_state().capacity);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_sources_probe_limit_and_collisions)
+	{
+		/* Sources sharing a home slot fill its probe span; one more is rejected while the table
+		 * still has room. Expiring one in the middle leaves the later ones reachable with their
+		 * counters, and its slot is reused. */
+		const switch_time_t t0 = 1000000000;
+		char hosts[9][32];
+		uint32_t home = 0, slot, i;
+		int found = 0, pppt[9], after;
+		switch_rtp_pvt_auto_adj_state_t state;
+
+		fst_requires(learn_open("5"));
+		fst_requires(switch_rtp_pvt_get_auto_adj_home_slot(media_rtp, learn_host(hosts[0], sizeof(hosts[0]), 0), &home) == SWITCH_STATUS_SUCCESS);
+		found = 1;
+		for (i = 1; i < 1 << 17 && found < 9; i++) {
+			learn_host(hosts[found], sizeof(hosts[found]), i);
+			if (switch_rtp_pvt_get_auto_adj_home_slot(media_rtp, hosts[found], &slot) == SWITCH_STATUS_SUCCESS && slot == home) found++;
+		}
+		fst_requires(found == 9);
+
+		for (i = 0; i < 8; i++) {
+			fst_check(learn_check(hosts[i], t0) == 0);
+			fst_check(learn_check(hosts[i], t0) == 0);
+		}
+		fst_check(learn_state().tracked == 8);
+		fst_check(learn_check(hosts[8], t0) == 1);
+		state = learn_state();
+		fst_check(state.tracked == 8 && state.untracked == 1);
+
+		/* Refresh all but the fourth, then expire it alone. */
+		for (i = 0; i < 8; i++) {
+			if (i != 3) fst_check(learn_check(hosts[i], t0 + 4000000) == 0);
+			pppt[i] = -1;
+			switch_rtp_pvt_get_auto_adj_source(media_rtp, hosts[i], &pppt[i], NULL);
+		}
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 5000001) == SWITCH_STATUS_SUCCESS);
+		state = learn_state();
+		fst_check(state.tracked == 7 && state.tombstones == 1);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, hosts[3], NULL, NULL) == SWITCH_STATUS_NOTFOUND);
+		for (i = 4; i < 8; i++) {
+			after = -1;
+			fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, hosts[i], &after, NULL) == SWITCH_STATUS_SUCCESS);
+			fst_check(after == pppt[i]);
+		}
+
+		fst_check(learn_check(hosts[8], t0 + 5000001) == 0);
+		state = learn_state();
+		fst_check(state.tracked == 8 && state.tombstones == 0 && state.untracked == 1);
+
+		/* Everything expires; the span is left with no tombstones. */
+		for (i = 0; i < 4; i++) {
+			fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 20000000) == SWITCH_STATUS_SUCCESS);
+		}
+		state = learn_state();
+		fst_check(state.tracked == 0 && state.tombstones == 0);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_sources_probe_wraps_at_the_last_slot)
+	{
+		/* Sources homed on the last slot continue from slot 0: a removed entry at the end leaves
+		 * the wrapped ones reachable, its slot is reused, and full expiry leaves no tombstones. */
+		const switch_time_t t0 = 1000000000;
+		char hosts[9][32];
+		uint32_t last, slot, i;
+		int found = 0, pppt[9], after;
+		switch_rtp_pvt_auto_adj_state_t state;
+
+		fst_requires(learn_open("5"));
+		last = learn_state().slots - 1;
+		for (i = 0; i < 1 << 17 && found < 9; i++) {
+			learn_host(hosts[found], sizeof(hosts[found]), i);
+			if (switch_rtp_pvt_get_auto_adj_home_slot(media_rtp, hosts[found], &slot) == SWITCH_STATUS_SUCCESS && slot == last) found++;
+		}
+		fst_requires(found == 9);
+
+		for (i = 0; i < 8; i++) {
+			fst_check(learn_check(hosts[i], t0) == 0);
+			fst_check(learn_check(hosts[i], t0) == 0);
+		}
+		fst_check(learn_check(hosts[8], t0) == 1);
+		state = learn_state();
+		fst_check(state.tracked == 8 && state.untracked == 1);
+
+		/* The first one sits on the last slot; expire it alone. */
+		for (i = 1; i < 8; i++) {
+			fst_check(learn_check(hosts[i], t0 + 4000000) == 0);
+			pppt[i] = -1;
+			switch_rtp_pvt_get_auto_adj_source(media_rtp, hosts[i], &pppt[i], NULL);
+		}
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 5000001) == SWITCH_STATUS_SUCCESS);
+		state = learn_state();
+		fst_check(state.tracked == 7 && state.tombstones == 1);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, hosts[0], NULL, NULL) == SWITCH_STATUS_NOTFOUND);
+		for (i = 1; i < 8; i++) {
+			after = -1;
+			fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, hosts[i], &after, NULL) == SWITCH_STATUS_SUCCESS);
+			fst_check(after == pppt[i]);
+		}
+
+		fst_check(learn_check(hosts[8], t0 + 5000001) == 0);
+		state = learn_state();
+		fst_check(state.tracked == 8 && state.tombstones == 0 && state.untracked == 1);
+
+		for (i = 0; i < 2; i++) {
+			fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 20000000) == SWITCH_STATUS_SUCCESS);
+		}
+		state = learn_state();
+		fst_check(state.tracked == 0 && state.tombstones == 0);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_sources_expiry_is_bounded_per_step)
+	{
+		/* Expiry removes at most eight sources per maintenance pass, oldest first, with an age
+		 * limit set by occupancy at the start of the pass: half a second when full, five seconds
+		 * at a sixteenth of capacity or less. Maintenance stops once nothing is tracked. */
+		const switch_time_t t0 = 1000000000;
+		switch_rtp_pvt_auto_adj_state_t state;
+		switch_rtp_pvt_inject_dos_state_t dos;
+		char host[32], fresh[32];
+		uint32_t runs;
+		int i;
+
+		fst_requires(learn_open("5"));
+		learn_fill(0, t0);
+		state = learn_state();
+		fst_requires(state.tracked == state.capacity);
+		fst_check(state.age_limit == 500000);
+
+		/* A source seen later outlives the others. */
+		learn_host(fresh, sizeof(fresh), 0);
+		for (i = 0; switch_rtp_pvt_get_auto_adj_source(media_rtp, fresh, NULL, NULL) != SWITCH_STATUS_SUCCESS; i++) {
+			learn_host(fresh, sizeof(fresh), (uint32_t)i + 1);
+		}
+		fst_check(learn_check(fresh, t0 + 400000) == 0);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, fresh, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 500000) == SWITCH_STATUS_SUCCESS);
+		fst_check(learn_state().tracked == state.capacity);
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 500001) == SWITCH_STATUS_SUCCESS);
+		fst_check(learn_state().tracked == state.capacity - 8);
+		/* At 248 tracked the limit is longer, so the same age no longer expires. */
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 500001) == SWITCH_STATUS_SUCCESS);
+		fst_check(learn_state().tracked == state.capacity - 8);
+
+		/* Past every age limit, eight per pass until only the refreshed source is left. */
+		fst_check(learn_check(fresh, t0 + 3000000) == 0);
+		for (i = 0; i < 40 && learn_state().tracked > 1; i++) {
+			uint32_t before = learn_state().tracked;
+
+			fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 5500000) == SWITCH_STATUS_SUCCESS);
+			fst_check(before - learn_state().tracked == (before - 1 < 8 ? before - 1 : 8));
+		}
+		state = learn_state();
+		fst_check(i == 31 && state.tracked == 1 && state.age_limit == 5000000);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, fresh, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 3000000 + 5000000) == SWITCH_STATUS_SUCCESS);
+		fst_check(learn_state().tracked == 1);
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 3000000 + 5000001) == SWITCH_STATUS_SUCCESS);
+		state = learn_state();
+		fst_check(state.tracked == 0);
+
+		dos = dos_state(SWITCH_RTP_PVT_INJECT_DOS_RTP);
+		runs = dos.maintenance_runs;
+		fst_requires(switch_rtp_pvt_inject_dos_tick_at(media_rtp, t0 + 9000000) == SWITCH_STATUS_SUCCESS);
+		fst_check(dos_state(SWITCH_RTP_PVT_INJECT_DOS_RTP).maintenance_runs == runs);
+		fst_check(learn_check(learn_host(host, sizeof(host), 99999), t0 + 9000000) == 0);
+		fst_check(learn_state().tracked == 1);
+
+		/* Tombstones a full table leaves behind are reused: it fills to capacity again. */
+		fst_check(learn_fill(110000, t0 + 9000000) > 0);
+		state = learn_state();
+		fst_check(state.tracked == state.capacity);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_sources_churn_reuses_storage)
+	{
+		/* Thousands of short-lived sources go through the same fixed storage: every one is
+		 * tracked, and expiry leaves no tombstones behind. */
+		const switch_time_t t0 = 1000000000;
+		switch_rtp_pvt_auto_adj_state_t state;
+		char host[32];
+		int i, admitted = 0;
+
+		fst_requires(learn_open("5"));
+		for (i = 0; i < 5000; i++) {
+			switch_time_t now = t0 + (switch_time_t)i * 6000000;
+
+			if (learn_check(learn_host(host, sizeof(host), (uint32_t)i), now) == 0) admitted++;
+			switch_rtp_pvt_inject_dos_tick_at(media_rtp, now + 5000001);
+		}
+		state = learn_state();
+		fst_check(admitted == 5000);
+		fst_check(state.tracked == 0 && state.untracked == 0 && state.tombstones == 0);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_sources_receive_path)
+	{
+		/* Real datagrams while learning: a non-advertised source is rejected from the fifth packet
+		 * in one ptime; the advertised address is never tracked; with the table unavailable a
+		 * non-advertised source is rejected rather than admitted uncounted. */
+		switch_rtp_pvt_auto_adj_state_t state;
+		uint16_t seq = 1;
+		int pppt = 0;
+
+		fst_requires(learn_open("5"));
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ);
+		fst_requires(switch_rtp_pvt_pin_inject_dos_clock(media_rtp, 1000000000) == SWITCH_STATUS_SUCCESS);
+		media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+		media_learn_fd[1] = make_udp_socket_at("127.0.0.3");
+		fst_requires(media_learn_fd[0] >= 0 && media_learn_fd[1] >= 0);
+
+		fst_check(learn_send(media_learn_fd[0], 6, &seq) == 2);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, "127.0.0.2", &pppt, NULL) == SWITCH_STATUS_SUCCESS && pppt == 6);
+
+		fst_check(learn_send(media_foreign_fd, 10, &seq) == 0);
+		fst_check(switch_rtp_pvt_get_auto_adj_source(media_rtp, "127.0.0.1", NULL, NULL) == SWITCH_STATUS_NOTFOUND);
+		fst_check(learn_state().tracked == 1);
+
+		fst_requires(switch_rtp_pvt_drop_auto_adj_table(media_rtp) == SWITCH_STATUS_SUCCESS);
+		fst_check(learn_send(media_learn_fd[1], 1, &seq) == 1);
+		state = learn_state();
+		fst_check(!state.available && state.untracked == 1);
+
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_config_threshold_values)
+	{
+		/* Only 0 or a whole number in [5, 65535] is taken; anything else leaves the check off. */
+		static const struct {
+			const char *value;
+			uint32_t threshold;
+		} cases[] = {
+			{ NULL, 0 }, { "", 0 }, { "0", 0 }, { "4", 0 }, { "5", 5 }, { "65535", 65535 },
+			{ "65536", 0 }, { "-5", 0 }, { "+5", 0 }, { " 5", 0 }, { "5 ", 0 }, { "5.9", 0 },
+			{ "5x", 0 }, { "0x10", 0 }, { "4294967301", 0 }, { "99999999999999999999999", 0 }
+		};
+		switch_rtp_pvt_auto_adj_state_t state;
+		size_t i;
+
+		fst_requires(learn_open("65536"));
+		state = learn_state();
+		fst_check(state.threshold == 0 && !state.available);
+		fst_check(learn_check("198.18.0.1", 1000000) == -1);
+
+		for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+			fst_requires(learn_reconfigure("rtp_packet_not_advertised_reject_threshold", cases[i].value, SWITCH_FALSE));
+			state = learn_state();
+			fst_check_int_equals(state.threshold, cases[i].threshold);
+			fst_check(state.available == (cases[i].threshold ? SWITCH_TRUE : SWITCH_FALSE));
+			fst_check(state.tracked == 0 && state.untracked == 0);
+		}
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_config_wait_for_advertised_values)
+	{
+		/* Milliseconds in [0, UINT32_MAX / 1000], stored in microseconds; anything else is off. */
+		static const struct {
+			const char *value;
+			uint32_t us;
+		} cases[] = {
+			{ NULL, 0 }, { "0", 0 }, { "1", 1000 }, { "250", 250000 }, { "4294967", 4294967000U },
+			{ "4294968", 0 }, { "-1", 0 }, { "1.5", 0 }, { "250ms", 0 }, { "99999999999", 0 }
+		};
+		size_t i;
+
+		fst_requires(learn_open(NULL));
+		for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+			fst_requires(learn_reconfigure("rtp_auto_adjustment_wait_for_advertised_ms", cases[i].value, SWITCH_FALSE));
+			fst_check_int_equals(learn_state().wait_for_advertised_us, cases[i].us);
+		}
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_config_without_channel)
+	{
+		/* A session created without a channel has both settings off and no table. */
+		switch_rtp_pvt_auto_adj_state_t state;
+
+		fst_requires(dos_open(SWITCH_FALSE));
+		state = learn_state();
+		fst_check(state.threshold == 0 && state.wait_for_advertised_us == 0 && !state.available);
+		fst_check(state.ptime_us == 20000);
+		fst_check(learn_check("198.18.0.1", 1000000) == -1);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_config_table_failure_rejects)
+	{
+		/* An enabled threshold whose table could not be set up keeps the threshold and rejects
+		 * every untracked source instead of admitting it. */
+		switch_rtp_pvt_auto_adj_state_t state;
+
+		fst_requires(learn_open("5"));
+		fst_requires(learn_reconfigure("rtp_packet_not_advertised_reject_threshold", "5", SWITCH_TRUE));
+		state = learn_state();
+		fst_check(state.threshold == 5 && !state.available);
+		fst_check(learn_check("198.18.0.1", 1000000) == 1);
+		fst_check(learn_check("198.18.0.2", 1000001) == 1);
+		fst_check_int_equals(learn_state().untracked, 2);
+
+		fst_requires(learn_reconfigure("rtp_packet_not_advertised_reject_threshold", "5", SWITCH_FALSE));
+		state = learn_state();
+		fst_check(state.threshold == 5 && state.available && state.untracked == 0);
+		fst_check(learn_check("198.18.0.1", 1000000) == 0);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_auto_adj_ptime_in_microseconds)
+	{
+		/* The per-ptime window is the packet time in microseconds whichever unit the session was
+		 * created with: five packets 1 ms apart inside one 20 ms window reach the threshold. */
+		const switch_time_t t0 = 1000000000;
+		switch_rtp_pvt_auto_adj_state_t state;
+		int pass, i;
+
+		for (pass = 0; pass < 2; pass++) {
+			media_ms_ptime = pass;
+			fst_requires(learn_open("5"));
+			state = learn_state();
+			fst_check_int_equals(state.ptime_us, 20000);
+			fst_check(state.available && state.threshold == 5);
+
+			for (i = 0; i < 4; i++) {
+				fst_check(learn_check("198.18.0.1", t0 + i * 1000) == 0);
+			}
+			fst_check(learn_check("198.18.0.1", t0 + 4 * 1000) == 1);
+			media_cleanup();
+		}
+
+		/* An interval change passes microseconds even on a session created with milliseconds, as
+		 * switch_core_media_set_codec does: 31 ms apart is one packet per 30 ms window. */
+		media_ms_ptime = 1;
+		fst_requires(learn_open("5"));
+		fst_requires(switch_rtp_change_interval(media_rtp, 30000, 240) == SWITCH_STATUS_SUCCESS);
+		fst_check_int_equals(learn_state().ptime_us, 30000);
+		for (i = 0; i < 8; i++) {
+			fst_check(learn_check("198.18.0.2", t0 + i * 31000) == 0);
+		}
+		for (i = 0; i < 4; i++) {
+			fst_check(learn_check("198.18.0.3", t0 + i * 1000) == 0);
+		}
+		fst_check(learn_check("198.18.0.3", t0 + 4 * 1000) == 1);
+
+		/* The age-limit floor is four packet times of the new interval. */
+		fst_requires(switch_rtp_change_interval(media_rtp, 2000000, 16000) == SWITCH_STATUS_SUCCESS);
+		state = learn_state();
+		fst_check(state.ptime_us == 2000000 && state.age_limit == 8000000);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_adjust_order_legacy_modes)
+	{
+		/* Both opt-ins off (no channel, so the default count of 10): the legacy count still decides. The tenth datagram from a new
+		 * source moves the target and closes the window, the ninth does not, in each read mode
+		 * the learning step now runs before: comfort noise, marker bits (whose read-buffer
+		 * flush runs after learning), marker bits on a BUNDLE session, proxy media and text. */
+		enum { PLAIN, CN, MARKER, BUNDLE_MARKER, PROXY, TEXT, MODES };
+		uint16_t seq = 1;
+		int mode;
+
+		for (mode = 0; mode < MODES; mode++) {
+			fst_requires(dos_open(SWITCH_FALSE));
+			if (mode == PROXY) switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_PROXY_MEDIA);
+			if (mode == TEXT) switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_TEXT);
+			if (mode == BUNDLE_MARKER) switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_BUNDLE_ACCEPT_ANY_PT);
+			fst_requires(adj_open_window(&seq));
+			media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+			fst_requires(media_learn_fd[0] >= 0);
+
+			fst_requires(adj_send_rtp(media_learn_fd[0], 9, &seq, mode == CN ? 13 : 0, mode == MARKER || mode == BUNDLE_MARKER));
+			fst_check(adj_target_is("127.0.0.1"));
+			fst_check(switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+			fst_requires(adj_send_rtp(media_learn_fd[0], 1, &seq, mode == CN ? 13 : 0, mode == MARKER || mode == BUNDLE_MARKER));
+			fst_check(adj_target_is("127.0.0.2"));
+			fst_check(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+			media_cleanup();
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_adjust_order_flush_short_and_break)
+	{
+		/* Learning runs on the datagram just read, before a pending flush drains the socket:
+		 * the datagram read when the flush runs counts (an intentional change from the order
+		 * before, where the flush ran first and the datagram did not count). Datagrams shorter
+		 * than 5 bytes and muxed RTCP never count; after a break the tenth still moves the target. A short
+		 * datagram makes a blocking read wait for the next one, so a full packet is always
+		 * queued behind it. On audio a datagram under 12 bytes ends the read before learning. */
+		const uint8_t short_rtp[] = { 0x80, 0, 0, 1 };
+		uint8_t packet[172];
+		uint16_t seq = 1;
+		switch_frame_t frame;
+
+		fst_requires(dos_open(SWITCH_FALSE));
+		fst_requires(adj_open_window(&seq));
+		media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+		fst_requires(media_learn_fd[0] >= 0);
+
+		fst_requires(adj_send_rtp(media_learn_fd[0], 8, &seq, 0, SWITCH_FALSE));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, short_rtp, sizeof(short_rtp)));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, short_rtp, sizeof(short_rtp)));
+		adj_rtp_packet(packet, &seq, 0, SWITCH_FALSE);
+		fst_requires(adj_send_read(media_learn_fd[0], packet, sizeof(packet)));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_check(switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+
+		switch_rtp_flush(media_rtp);
+		fst_requires(adj_send_rtp(media_learn_fd[0], 1, &seq, 0, SWITCH_FALSE));
+		fst_check(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_FLUSH));
+		fst_check(adj_target_is("127.0.0.2"));
+		media_cleanup();
+
+		/* The same on proxy media, where the size check that ends an audio read does not apply:
+		 * eight full, two short and the ninth full leave the target. */
+		fst_requires(dos_open(SWITCH_FALSE));
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_PROXY_MEDIA);
+		fst_requires(adj_open_window(&seq));
+		media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+		fst_requires(media_learn_fd[0] >= 0);
+		fst_requires(adj_send_rtp(media_learn_fd[0], 8, &seq, 0, SWITCH_FALSE));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, short_rtp, sizeof(short_rtp)));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, short_rtp, sizeof(short_rtp)));
+		adj_rtp_packet(packet, &seq, 0, SWITCH_FALSE);
+		fst_requires(adj_send_read(media_learn_fd[0], packet, sizeof(packet)));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_requires(adj_send_rtp(media_learn_fd[0], 1, &seq, 0, SWITCH_FALSE));
+		fst_check(adj_target_is("127.0.0.2"));
+		media_cleanup();
+
+		/* The same on UDPTL, which takes any datagram: eight, two short and the ninth leave the
+		 * target, the tenth moves it. */
+		fst_requires(dos_open(SWITCH_FALSE));
+		fst_requires(adj_open_window(&seq));
+		fst_requires(switch_rtp_udptl_mode(media_rtp) == SWITCH_STATUS_SUCCESS);
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ);
+		media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+		fst_requires(media_learn_fd[0] >= 0);
+		fst_requires(adj_send_udptl(media_learn_fd[0], 8));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, short_rtp, sizeof(short_rtp)));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, short_rtp, sizeof(short_rtp)));
+		fst_requires(adj_send_udptl(media_learn_fd[0], 1));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_requires(adj_send_udptl(media_learn_fd[0], 1));
+		fst_check(adj_target_is("127.0.0.2"));
+		media_cleanup();
+
+		/* Muxed RTCP from the new source is handled before the learning step and never counts:
+		 * eight RTP, two RTCP and the ninth RTP leave the target; the tenth RTP moves it. */
+		fst_requires(learn_open(NULL));
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_RTCP_MUX);
+		fst_requires(switch_rtp_activate_rtcp(media_rtp, -1, media_port, SWITCH_TRUE) == SWITCH_STATUS_SUCCESS);
+		fst_requires(adj_open_window(&seq));
+		media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+		fst_requires(media_learn_fd[0] >= 0);
+		fst_requires(adj_send_rtp(media_learn_fd[0], 8, &seq, 0, SWITCH_FALSE));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, dos_rtcp, sizeof(dos_rtcp)));
+		fst_requires(send_udp_packet(media_learn_fd[0], media_port, dos_rtcp, sizeof(dos_rtcp)));
+		adj_rtp_packet(packet, &seq, 0, SWITCH_FALSE);
+		fst_requires(adj_send_read(media_learn_fd[0], packet, sizeof(packet)));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_requires(adj_send_rtp(media_learn_fd[0], 1, &seq, 0, SWITCH_FALSE));
+		fst_check(adj_target_is("127.0.0.2"));
+		media_cleanup();
+
+		/* Break: nine counted, then the break's wake-up datagram and the tenth packet. */
+		fst_requires(dos_open(SWITCH_FALSE));
+		fst_requires(adj_open_window(&seq));
+		media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+		fst_requires(media_learn_fd[0] >= 0);
+		fst_requires(adj_send_rtp(media_learn_fd[0], 9, &seq, 0, SWITCH_FALSE));
+		fst_check(adj_target_is("127.0.0.1"));
+		switch_rtp_break(media_rtp);
+		adj_rtp_packet(packet, &seq, 0, SWITCH_FALSE);
+		fst_requires(adj_send_read(media_learn_fd[0], packet, sizeof(packet)));
+		if (!adj_target_is("127.0.0.2")) media_read(&frame, SWITCH_IO_FLAG_NOBLOCK);
+		fst_check(adj_target_is("127.0.0.2"));
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_adjust_wait_for_advertised_follows_the_datagram)
+	{
+		/* With the wait on, whether a datagram comes from the advertised address is decided
+		 * from the source the learning step moves to. A new source moves the target only at the
+		 * count and keeps the window open; the advertised address from a new port moves it back
+		 * at once and closes the window. */
+		uint16_t seq = 1;
+		switch_port_t port;
+		int fd;
+
+		fst_requires(learn_open(NULL));
+		fst_requires(learn_reconfigure("rtp_auto_adjustment_wait_for_advertised_ms", "5000", SWITCH_FALSE));
+		fst_requires(adj_open_window(&seq));
+		media_learn_fd[0] = make_udp_socket_at("127.0.0.2");
+		media_learn_fd[1] = make_udp_sink(&port);
+		fst_requires(media_learn_fd[0] >= 0 && media_learn_fd[1] >= 0);
+
+		fst_requires(adj_send_rtp(media_learn_fd[0], 9, &seq, 0, SWITCH_FALSE));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_requires(adj_send_rtp(media_learn_fd[0], 1, &seq, 0, SWITCH_FALSE));
+		fst_check(adj_target_is("127.0.0.2"));
+		fst_check(switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+
+		fst_requires(adj_send_rtp(media_learn_fd[1], 1, &seq, 0, SWITCH_FALSE));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_check_int_equals(switch_rtp_get_eff_remote_port(media_rtp), port);
+		fst_check(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+		media_cleanup();
+
+		/* Fax: after a switch to UDPTL the window reopens, as a T.38 re-INVITE does. The
+		 * advertised address sent the last RTP datagram; a single UDPTL datagram from a new
+		 * source is still one count, not an advertised-address match. */
+		fst_requires(learn_open(NULL));
+		fst_requires(learn_reconfigure("rtp_auto_adjustment_wait_for_advertised_ms", "5000", SWITCH_FALSE));
+		fst_requires(adj_open_window(&seq));
+		fst_requires(adj_send_rtp(media_fd, 1, &seq, 0, SWITCH_FALSE));
+		fst_check(!switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+		fst_requires(switch_rtp_udptl_mode(media_rtp) == SWITCH_STATUS_SUCCESS);
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ);
+		fd = make_udp_socket_at("127.0.0.2");
+		media_learn_fd[0] = fd;
+		fst_requires(fd >= 0);
+		fst_requires(adj_send_udptl(fd, 1));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_check(switch_rtp_test_flag(media_rtp, SWITCH_RTP_FLAG_AUTOADJ));
+		/* The datagrams are counted: the tenth from the same source moves the target. */
+		fst_requires(adj_send_udptl(fd, 8));
+		fst_check(adj_target_is("127.0.0.1"));
+		fst_requires(adj_send_udptl(fd, 1));
+		fst_check(adj_target_is("127.0.0.2"));
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_jb_drain_reject_budget_keeps_the_returned_report)
+	{
+		/* The jitter-buffer drain stops after one read's worth of rejects, but only after the
+		 * packet the last read returned is handled: a receiver report queued right behind the
+		 * last reject of the budget must still be processed, not dropped by the main read that
+		 * follows. */
+		const uint8_t unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
+		uint8_t packet[172];
+		uint8_t rr[32] = { 0x81, 201, 0, 7, 0x12, 0x34, 0x56, 0x78 };
+		uint32_t report_ssrc;
+		switch_frame_t frame = {0};
+		switch_rtcp_frame_t report;
+		switch_port_t foreign_port;
+		int i, reads, observed = 0;
+		switch_call_cause_t cause;
+
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(media_open(1));
+		switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_RTCP_MUX);
+		fst_requires(switch_rtp_activate_rtcp(media_rtp, -1, media_port, SWITCH_TRUE) == SWITCH_STATUS_SUCCESS);
+		fst_requires(switch_rtp_activate_jitter_buffer(media_rtp, 1, 10, 160, 8000) == SWITCH_STATUS_SUCCESS);
+		media_foreign_fd = make_udp_sink(&foreign_port);
+		fst_requires(media_foreign_fd >= 0);
+		report_ssrc = htonl(switch_rtp_get_ssrc(media_rtp));
+		memcpy(rr + 8, &report_ssrc, sizeof(report_ssrc));
+
+		for (i = 0; i < SWITCH_RTP_PVT_MAX_REJECTED_PER_READ - 1; i++) fst_requires(send_udp_packet(media_foreign_fd, media_port, unknown, sizeof(unknown)));
+		media_fork_packet(packet, 1);
+		fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+		fst_requires(send_udp_packet(media_foreign_fd, media_port, unknown, sizeof(unknown)));
+		fst_requires(send_udp_packet(media_fd, media_port, rr, sizeof(rr)));
+		fst_requires(media_ready());
+
+		for (reads = 0; reads < 10 && !observed; reads++) {
+			media_read(&frame, SWITCH_IO_FLAG_NONE);
+			memset(&report, 0, sizeof(report));
+			if (switch_rtcp_zerocopy_read_frame(media_rtp, &report) == SWITCH_STATUS_SUCCESS &&
+				report.report_count && report.reports[0].ssrc == switch_rtp_get_ssrc(media_rtp)) {
+				observed = 1;
+			}
+		}
+		fst_check(observed);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
 	FST_TEST_BEGIN(test_unnegotiated_payload_controls)
 	{
 		uint8_t packet[172];
@@ -2095,7 +4035,7 @@ FST_TEARDOWN_END()
 			fst_requires(media_ready());
 			fst_check(media_read(&frame, SWITCH_IO_FLAG_NOBLOCK) == SWITCH_STATUS_BREAK);
 			/* Exhaust the discard budget, then read the remaining audio. */
-			for (i = 0; i < 24; i++) fst_requires(send_udp_packet(media_fd, media_port, packet, 12));
+			for (i = 0; i < SWITCH_RTP_PVT_MAX_REJECTED_PER_READ + 4; i++) fst_requires(send_udp_packet(media_fd, media_port, packet, 12));
 			media_fork_packet(packet, 1);
 			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
 			fst_requires(media_ready());

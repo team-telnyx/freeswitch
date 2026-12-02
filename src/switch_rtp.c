@@ -99,7 +99,9 @@
 #define RTP_MAGIC_NUMBER 42
 #define WARN_SRTP_ERRS 10
 #define MAX_SRTP_ERRS 100
-#define RTP_MAX_REJECTED_PACKETS_PER_READ 20
+/* Datagrams one public read may reject (sources, payload types) before it stops reading the
+ * socket; shared by every receive step of that read. */
+#define RTP_MAX_REJECTED_PACKETS_PER_READ SWITCH_RTP_PVT_MAX_REJECTED_PER_READ
 #define RTP_MOS_PACKET_LOSS_PENALTY 2.5
 #define RTP_MOS_JITTER_PENALTY 2.0
 #define RTP_PUBLISH_STATS_INTERVAL_MS 5000
@@ -425,6 +427,91 @@ struct trickle_cb_ctx {
 
 /* Forward decls */
 static switch_status_t parse_cand_line(const char *line, switch_rtp_ice_cand_t *out);
+typedef struct switch_rtp_inject_auto_adj_source_s switch_rtp_inject_auto_adj_source_t;
+
+/* Learning-source tracking capacity. The index has four times as many slots as there are entries,
+ * and a source sits within RTP_AUTO_ADJ_SOURCE_PROBES slots of its home slot, so a lookup or an
+ * insert touches at most that many slots. */
+#define RTP_AUTO_ADJ_SOURCES_MAX 256
+#define RTP_AUTO_ADJ_SOURCE_SLOTS 1024
+#define RTP_AUTO_ADJ_SOURCE_PROBES 8
+/* Expired sources removed per maintenance pass. */
+#define RTP_AUTO_ADJ_SOURCE_EXPIRE_PER_STEP 8
+#define RTP_AUTO_ADJ_SLOT_EMPTY 0
+#define RTP_AUTO_ADJ_SLOT_TOMBSTONE UINT16_MAX
+
+struct switch_rtp_inject_auto_adj_source_s {
+	int count;
+	int pppt;
+	switch_time_t ts;
+	uint8_t init;
+	switch_time_t last_seen;
+	/* Index slot that holds this entry. */
+	uint16_t slot;
+	switch_rtp_inject_auto_adj_source_t *lru_prev;
+	/* Next in the expiry order, or next free entry. */
+	switch_rtp_inject_auto_adj_source_t *lru_next;
+	char key[50];
+};
+
+/* Allocated once, at creation, when the opt-in is enabled. Index slots hold an entry number plus
+ * one, RTP_AUTO_ADJ_SLOT_EMPTY or RTP_AUTO_ADJ_SLOT_TOMBSTONE. */
+typedef struct {
+	switch_rtp_inject_auto_adj_source_t entries[RTP_AUTO_ADJ_SOURCES_MAX];
+	uint16_t slots[RTP_AUTO_ADJ_SOURCE_SLOTS];
+	switch_rtp_inject_auto_adj_source_t *free_list;
+	/* Per-session seed for the home-slot hash. */
+	uint32_t seed;
+} switch_rtp_inject_auto_adj_table_t;
+
+typedef struct {
+	const char *name;
+	/* Datagrams in the current one-second window; saturates. */
+	uint32_t count;
+	/* Rate of the last complete window, or of the open first window. */
+	uint32_t pps;
+	/* Window start; 0 until the next maintenance opens the window. */
+	switch_time_t ts;
+	switch_sockaddr_t *last_address;
+	switch_time_t last_alert_log;
+	uint8_t init;
+	switch_rtp_inject_auto_adj_table_t *auto_adj_sources;
+	switch_rtp_inject_auto_adj_source_t *lru_head;
+	switch_rtp_inject_auto_adj_source_t *lru_tail;
+	uint32_t auto_adj_sources_count;
+	/* Datagrams rejected because their source could not be tracked; wraps. */
+	uint32_t auto_adj_untracked;
+} switch_rtp_inject_dos_packet_t;
+
+typedef struct {
+	switch_rtp_inject_dos_packet_t rtp;
+	switch_rtp_inject_dos_packet_t rtcp;
+	switch_rtp_inject_dos_packet_t dtls;
+	switch_rtp_inject_dos_packet_t stun;
+	switch_rtp_inject_dos_packet_t unknown;
+	uint16_t packet_not_advertised_reject_thr;
+	/* Datagrams rejected by the admission checks; wraps, only differences are meaningful. */
+	uint32_t rejected;
+	/* Rejects the current public read may still consume from the socket; set when it starts. */
+	uint32_t read_rejects_left;
+	/* Set when a category counts a datagram; cleared once every category is idle again. */
+	uint8_t maintain;
+	/* Maintenance passes run; wraps, only differences are meaningful. */
+	uint32_t maintenance_runs;
+	/* Tests only: when set, maintenance on the receive path uses this time. */
+	switch_time_t clock_pin;
+	/* The packet time in microseconds, set at creation and on every interval change. */
+	switch_time_t ptime_us;
+} switch_rtp_inject_dos_t;
+
+#define RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN 5
+#define RTP_AUTO_ADJ_SOURCE_AGE_LIMIT_MAX_US 5000000
+#define RTP_AUTO_ADJ_SOURCE_AGE_LIMIT_MIN_US 500000
+/* Expiry shortens linearly from the maximum to the minimum age as the table fills, from a
+ * sixteenth of capacity (the proportion upstream used) to full. */
+#define RTP_AUTO_ADJ_SOURCE_PRESSURE_LOW (RTP_AUTO_ADJ_SOURCES_MAX / 16)
+#define RTP_AUTO_ADJ_SOURCE_PRESSURE_HIGH RTP_AUTO_ADJ_SOURCES_MAX
+#define RTP_AUTO_ADJ_SOURCE_AGE_LIMIT_PTIME_FACTOR 4
 
 /* Each component owns an unresolved episode and a bounded replay cache. */
 typedef struct {
@@ -444,6 +531,8 @@ typedef struct {
 	uint8_t failed;
 	switch_ice_controlling_lock_component_t component[2];
 } switch_ice_controlling_lock_t;
+
+static switch_rtp_inject_auto_adj_table_t *switch_rtp_inject_auto_adj_table_new(switch_memory_pool_t *pool);
 
 struct switch_rtp {
 	switch_rtp_pvt_dtls_destination_hook_t dtls_destination_hook;
@@ -485,6 +574,8 @@ struct switch_rtp {
 	uint32_t autoadj_window;
 	uint32_t autoadj_threshold;
 	uint32_t autoadj_tally;
+	uint32_t autoadj_wait_for_advertised_interval;
+	switch_time_t autoadj_last_ts;
 
 	uint32_t rtcp_autoadj_window;
 	uint32_t rtcp_autoadj_threshold;
@@ -561,6 +652,7 @@ struct switch_rtp {
 	char *local_host_str;
 	char *remote_host_str;
 	char *eff_remote_host_str;
+	char from_host_str[50];
 	switch_time_t first_stun;
 	switch_time_t last_stun;
 	uint32_t samples_per_interval;
@@ -676,6 +768,7 @@ struct switch_rtp {
 	uint8_t has_rtp;
 	uint8_t has_rtcp;
 	uint8_t has_ice;
+	uint8_t has_dtls;
 	uint8_t punts;
 	uint8_t clean;
 	uint32_t last_max_vb_frames;
@@ -690,6 +783,7 @@ struct switch_rtp {
 	uint8_t ext_total_len;
 	ext_mid_t ext_mid;
 	struct trickle_cb_ctx trickle;
+	switch_rtp_inject_dos_t inject_dos;
 };
 
 #if 0
@@ -8337,6 +8431,344 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_dtls_input_from(switch_rtp_t *rtp
 	return state_result < 0 ? SWITCH_STATUS_FALSE : SWITCH_STATUS_SUCCESS;
 }
 
+/* Media liveness: a datagram counts as activity once its source is admitted, whatever the
+ * payload checks after admission then do with it. */
+static inline void rtp_note_admitted_activity(switch_rtp_t *rtp_session)
+{
+	if (rtp_session->media_timeout || rtp_session->ice.ice_user) {
+		rtp_session->last_media = switch_micro_time_now();
+	}
+}
+
+/* Without ICE a DTLS-SRTP peer can send from a tuple other than its SDP address (NAT,
+ * multi-homed host), and no SRTP media precedes the keys for auto-adjust to learn from.
+ * Feed its handshake, and the server's bounded final-flight recovery at READY, to the
+ * association; replies still go to dtls->remote_addr. The association can be replaced
+ * under ice_mutex, so decide from one snapshot taken under it. */
+static switch_bool_t non_ice_dtls_accepts_foreign_tuple(switch_rtp_t *rtp_session)
+{
+	switch_dtls_t *dtls;
+	switch_bool_t accept = SWITCH_FALSE;
+
+	switch_mutex_lock(rtp_session->ice_mutex);
+	dtls = rtp_session->dtls;
+	if (dtls && (dtls->state == DS_HANDSHAKE || dtls->state == DS_SETUP ||
+			(dtls->state == DS_READY && (dtls->type & DTLS_TYPE_SERVER)))) {
+		accept = SWITCH_TRUE;
+	}
+	switch_mutex_unlock(rtp_session->ice_mutex);
+
+	return accept;
+}
+
+static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t *bytes, switch_frame_flag_t *flags,
+									   payload_map_t **pmapP, switch_status_t poll_status, switch_bool_t return_jb_packet,
+									   switch_bool_t *retry_rejected);
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_media_liveness(switch_rtp_t *rtp_session,
+	switch_time_t *last_media, uint32_t *missed_count)
+{
+	if (!rtp_session || !last_media || !missed_count) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	*last_media = rtp_session->last_media;
+	*missed_count = rtp_session->missed_count;
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_rejected_total(switch_rtp_t *rtp_session, uint32_t *rejected)
+{
+	if (!rtp_session || !rejected) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	*rejected = rtp_session->inject_dos.rejected;
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_srtp_recv_errors(switch_rtp_t *rtp_session, uint32_t *errors)
+{
+	if (!rtp_session || !errors) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	*errors = rtp_session->srtp_errs[rtp_session->srtp_idx_rtp];
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+static void switch_rtp_inject_dos_maintain(switch_rtp_t *rtp_session, switch_time_t now);
+static inline switch_bool_t switch_rtp_inject_dos_due(switch_rtp_t *rtp_session);
+static inline uint32_t switch_rtp_inject_auto_adj_home(const switch_rtp_inject_auto_adj_table_t *table, const char *key);
+static switch_rtp_inject_auto_adj_source_t *switch_rtp_inject_auto_adj_find(switch_rtp_inject_dos_packet_t *packet,
+	const char *src_host, switch_bool_t insert);
+static switch_bool_t switch_rtp_inject_auto_adj_check(switch_rtp_t *rtp_session, switch_rtp_inject_dos_packet_t *packet,
+	const char *src_host, switch_time_t now);
+static switch_time_t switch_rtp_inject_auto_adj_age_limit(uint32_t count, switch_time_t ptime_us);
+static inline switch_time_t switch_rtp_inject_ptime_us(switch_rtp_t *rtp_session);
+static void switch_rtp_inject_auto_adj_configure(switch_rtp_t *rtp_session, switch_channel_t *channel, switch_bool_t table_fails);
+
+static switch_rtp_inject_dos_packet_t *pvt_inject_dos_category(switch_rtp_t *rtp_session,
+	switch_rtp_pvt_inject_dos_category_t category)
+{
+	switch (category) {
+	case SWITCH_RTP_PVT_INJECT_DOS_RTP: return &rtp_session->inject_dos.rtp;
+	case SWITCH_RTP_PVT_INJECT_DOS_RTCP: return &rtp_session->inject_dos.rtcp;
+	case SWITCH_RTP_PVT_INJECT_DOS_DTLS: return &rtp_session->inject_dos.dtls;
+	case SWITCH_RTP_PVT_INJECT_DOS_STUN: return &rtp_session->inject_dos.stun;
+	case SWITCH_RTP_PVT_INJECT_DOS_UNKNOWN: return &rtp_session->inject_dos.unknown;
+	}
+
+	return NULL;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_inject_dos_state(switch_rtp_t *rtp_session,
+	switch_rtp_pvt_inject_dos_category_t category, switch_rtp_pvt_inject_dos_state_t *state)
+{
+	switch_rtp_inject_dos_packet_t *packet;
+
+	if (!rtp_session || !state || !(packet = pvt_inject_dos_category(rtp_session, category))) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	memset(state, 0, sizeof(*state));
+	state->count = packet->count;
+	state->pps = packet->pps;
+	state->window_start = packet->ts;
+	state->last_alert = packet->last_alert_log;
+	state->first_window = packet->init ? SWITCH_TRUE : SWITCH_FALSE;
+	state->maintain = rtp_session->inject_dos.maintain ? SWITCH_TRUE : SWITCH_FALSE;
+	state->maintenance_runs = rtp_session->inject_dos.maintenance_runs;
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_set_inject_dos_count(switch_rtp_t *rtp_session,
+	switch_rtp_pvt_inject_dos_category_t category, uint32_t count)
+{
+	switch_rtp_inject_dos_packet_t *packet;
+
+	if (!rtp_session || !(packet = pvt_inject_dos_category(rtp_session, category))) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	packet->count = count;
+	if (packet->init) {
+		packet->pps = count;
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_pin_inject_dos_clock(switch_rtp_t *rtp_session, switch_time_t now)
+{
+	if (!rtp_session) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	rtp_session->inject_dos.clock_pin = now;
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_inject_dos_tick_at(switch_rtp_t *rtp_session, switch_time_t now)
+{
+	if (!rtp_session) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (switch_rtp_inject_dos_due(rtp_session)) {
+		switch_rtp_inject_dos_maintain(rtp_session, now);
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_state(switch_rtp_t *rtp_session, switch_rtp_pvt_auto_adj_state_t *state)
+{
+	switch_rtp_inject_dos_packet_t *packet;
+	uint32_t i;
+
+	if (!rtp_session || !state) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	packet = &rtp_session->inject_dos.rtp;
+	memset(state, 0, sizeof(*state));
+	state->available = packet->auto_adj_sources ? SWITCH_TRUE : SWITCH_FALSE;
+	state->tracked = packet->auto_adj_sources_count;
+	state->capacity = RTP_AUTO_ADJ_SOURCES_MAX;
+	state->slots = RTP_AUTO_ADJ_SOURCE_SLOTS;
+	state->probes = RTP_AUTO_ADJ_SOURCE_PROBES;
+	state->expire_per_step = RTP_AUTO_ADJ_SOURCE_EXPIRE_PER_STEP;
+	state->untracked = packet->auto_adj_untracked;
+	state->age_limit = switch_rtp_inject_auto_adj_age_limit(packet->auto_adj_sources_count, switch_rtp_inject_ptime_us(rtp_session));
+	state->threshold = rtp_session->inject_dos.packet_not_advertised_reject_thr;
+	state->wait_for_advertised_us = rtp_session->autoadj_wait_for_advertised_interval;
+	state->ptime_us = switch_rtp_inject_ptime_us(rtp_session);
+
+	if (packet->auto_adj_sources) {
+		for (i = 0; i < RTP_AUTO_ADJ_SOURCE_SLOTS; i++) {
+			if (packet->auto_adj_sources->slots[i] == RTP_AUTO_ADJ_SLOT_TOMBSTONE) {
+				state->tombstones++;
+			}
+		}
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_auto_adj_check_at(switch_rtp_t *rtp_session, const char *host,
+	switch_time_t now, switch_bool_t *reject)
+{
+	if (!rtp_session || zstr(host) || !reject ||
+		rtp_session->inject_dos.packet_not_advertised_reject_thr < RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	*reject = switch_rtp_inject_auto_adj_check(rtp_session, &rtp_session->inject_dos.rtp, host, now);
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_source(switch_rtp_t *rtp_session, const char *host,
+	int *pppt, switch_time_t *last_seen)
+{
+	switch_rtp_inject_auto_adj_source_t *src;
+
+	if (!rtp_session || zstr(host)) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	if (!(src = switch_rtp_inject_auto_adj_find(&rtp_session->inject_dos.rtp, host, SWITCH_FALSE))) {
+		return SWITCH_STATUS_NOTFOUND;
+	}
+
+	if (pppt) {
+		*pppt = src->pppt;
+	}
+
+	if (last_seen) {
+		*last_seen = src->last_seen;
+	}
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_auto_adj_home_slot(switch_rtp_t *rtp_session, const char *host, uint32_t *slot)
+{
+	if (!rtp_session || zstr(host) || !slot || !rtp_session->inject_dos.rtp.auto_adj_sources) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	*slot = switch_rtp_inject_auto_adj_home(rtp_session->inject_dos.rtp.auto_adj_sources, host);
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_drop_auto_adj_table(switch_rtp_t *rtp_session)
+{
+	if (!rtp_session) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	rtp_session->inject_dos.rtp.auto_adj_sources = NULL;
+	rtp_session->inject_dos.rtp.lru_head = NULL;
+	rtp_session->inject_dos.rtp.lru_tail = NULL;
+	rtp_session->inject_dos.rtp.auto_adj_sources_count = 0;
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_auto_adj_reconfigure(switch_rtp_t *rtp_session, switch_bool_t table_fails)
+{
+	if (!rtp_session) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	switch_rtp_inject_auto_adj_configure(rtp_session,
+		rtp_session->session ? switch_core_session_get_channel(rtp_session->session) : NULL, table_fails);
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_receive_once(switch_rtp_t *rtp_session, uint32_t timeout_ms,
+	switch_rtp_pvt_receive_result_t *result)
+{
+	switch_size_t bytes = 0;
+	switch_frame_flag_t flags = 0;
+	payload_map_t *pmap = NULL;
+	int32_t fdr = 0;
+	switch_time_t deadline;
+	switch_bool_t got_any = SWITCH_FALSE;
+	uint32_t rejected_before;
+
+	if (!rtp_session || !result || !switch_rtp_ready(rtp_session) || !rtp_session->read_pollfd) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	memset(result, 0, sizeof(*result));
+	deadline = switch_micro_time_now() + (switch_time_t)timeout_ms * 1000;
+	READ_INC(rtp_session);
+	rejected_before = rtp_session->inject_dos.rejected;
+
+	/* Wait up to timeout_ms for the first datagram, then keep reading what arrives within 50ms of
+	 * that first read. The bound applies to the waits between reads only: read_rtp_packet() may
+	 * wait internally after consuming a DTLS or STUN datagram, within its own read limits.
+	 * Classification is only reported for datagrams it returns on (RTP, RTCP); rejected
+	 * datagrams are counted in result->rejected. */
+	for (;;) {
+		switch_time_t now = switch_micro_time_now();
+
+		if (now >= deadline || switch_poll(rtp_session->read_pollfd, 1, &fdr, deadline - now) != SWITCH_STATUS_SUCCESS) {
+			break;
+		}
+
+		bytes = 0;
+		flags = 0;
+		if (!got_any) {
+			switch_time_t drain_end = switch_micro_time_now() + 50000;
+
+			if (drain_end < deadline) {
+				deadline = drain_end;
+			}
+			got_any = SWITCH_TRUE;
+		}
+		rtp_session->inject_dos.read_rejects_left = RTP_MAX_REJECTED_PACKETS_PER_READ;
+		result->status = read_rtp_packet(rtp_session, &bytes, &flags, &pmap, SWITCH_STATUS_SUCCESS, SWITCH_FALSE, NULL);
+		result->bytes = bytes;
+		if (rtp_session->has_rtp) result->has_rtp = SWITCH_TRUE;
+		if (rtp_session->has_rtcp) result->has_rtcp = SWITCH_TRUE;
+		if (rtp_session->has_ice) result->has_ice = SWITCH_TRUE;
+		if (rtp_session->has_dtls) result->has_dtls = SWITCH_TRUE;
+		if (result->status == SWITCH_STATUS_GENERR) {
+			break;
+		}
+	}
+
+	if (!got_any) {
+		READ_DEC(rtp_session);
+		return SWITCH_STATUS_TIMEOUT;
+	}
+
+	result->autoadj = switch_rtp_test_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ) ? SWITCH_TRUE : SWITCH_FALSE;
+	result->rejected = rtp_session->inject_dos.rejected - rejected_before;
+	result->rtp_dos_count = rtp_session->inject_dos.rtp.count;
+	result->dtls_dos_count = rtp_session->inject_dos.dtls.count;
+	result->stun_dos_count = rtp_session->inject_dos.stun.count;
+
+	switch_mutex_lock(rtp_session->ice_mutex);
+	result->inbound_media_idx = rtp_session->ice.inbound_media_idx;
+	switch_mutex_unlock(rtp_session->ice_mutex);
+
+	READ_DEC(rtp_session);
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_dtls_timer_tick(switch_rtp_t *rtp_session, dtls_type_t type)
 {
 	switch_dtls_t *dtls;
@@ -9557,6 +9989,8 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_change_interval(switch_rtp_t *rtp_ses
 	}
 
 	switch_rtp_set_interval(rtp_session, ms_per_packet, samples_per_interval);
+	/* Callers pass microseconds here, whatever unit the session was created with. */
+	rtp_session->inject_dos.ptime_us = ms_per_packet;
 
 	if (change_timer && rtp_session->timer_name) {
 		READ_INC(rtp_session);
@@ -9674,6 +10108,18 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_create(switch_rtp_t **new_rtp_session
 	switch_sockaddr_create(&rtp_session->from_addr, pool);
 	switch_sockaddr_create(&rtp_session->rtp_from_addr, pool);
 
+	switch_sockaddr_create(&rtp_session->inject_dos.rtp.last_address, pool);
+	switch_sockaddr_create(&rtp_session->inject_dos.rtcp.last_address, pool);
+	switch_sockaddr_create(&rtp_session->inject_dos.dtls.last_address, pool);
+	switch_sockaddr_create(&rtp_session->inject_dos.stun.last_address, pool);
+	switch_sockaddr_create(&rtp_session->inject_dos.unknown.last_address, pool);
+
+	rtp_session->inject_dos.rtp.name = "RTP";
+	rtp_session->inject_dos.rtcp.name = "RTCP";
+	rtp_session->inject_dos.dtls.name = "DTLS";
+	rtp_session->inject_dos.stun.name = "STUN";
+	rtp_session->inject_dos.unknown.name = "UNKNOWN";
+
 	if (rtp_session->flags[SWITCH_RTP_FLAG_ENABLE_RTCP]) {
 		switch_sockaddr_create(&rtp_session->rtcp_from_addr, pool);
 	}
@@ -9737,6 +10183,7 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_create(switch_rtp_t **new_rtp_session
 
 	switch_rtp_set_interval(rtp_session, ms_per_pkt, samples_per_interval);
 	rtp_session->conf_samples_per_interval = samples_per_interval;
+	rtp_session->inject_dos.ptime_us = us_per_packet;
 
 	if (rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] && zstr(timer_name)) {
 		timer_name = "soft";
@@ -9848,6 +10295,8 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_create(switch_rtp_t **new_rtp_session
 			rtp_session->publish_stats_interval_ms = rtp_publish_stats_interval_ms;
 		}
 	}
+
+	switch_rtp_inject_auto_adj_configure(rtp_session, channel, SWITCH_FALSE);
 
 	rtp_session->ready = 1;
 	*new_rtp_session = rtp_session;
@@ -10909,6 +11358,14 @@ SWITCH_DECLARE(void) switch_rtp_destroy(switch_rtp_t **rtp_session)
 	switch_rtp_release_port((*rtp_session)->rx_host, (*rtp_session)->rx_port);
 	switch_mutex_unlock((*rtp_session)->flag_mutex);
 
+	if ((*rtp_session)->inject_dos.rtp.auto_adj_sources) {
+		/* The table belongs to the session pool. */
+		(*rtp_session)->inject_dos.rtp.auto_adj_sources = NULL;
+		(*rtp_session)->inject_dos.rtp.lru_head = NULL;
+		(*rtp_session)->inject_dos.rtp.lru_tail = NULL;
+		(*rtp_session)->inject_dos.rtp.auto_adj_sources_count = 0;
+	}
+
 	return;
 }
 
@@ -11528,7 +11985,8 @@ static switch_size_t do_flush(switch_rtp_t *rtp_session, int force, switch_size_
 				if (bytes) {
 					int do_cng = 0;
 
-					if (rtp_session->media_timeout) {
+					/* Flushed datagrams skip source admission; only the current remote counts as activity. */
+					if (rtp_session->media_timeout && switch_cmp_addr(rtp_session->from_addr, rtp_session->remote_addr, SWITCH_FALSE)) {
 						rtp_session->last_media = switch_micro_time_now();
 					}
 
@@ -11659,7 +12117,495 @@ static int get_recv_payload(switch_rtp_t *rtp_session)
 	return r;
 }
 
+static void switch_rtp_inject_dos_alert_log(switch_rtp_t *rtp_session, switch_rtp_inject_dos_packet_t *packet, switch_time_t now)
+{
+	char host[100] = { 0 };
+
+	if (!packet->last_alert_log || now - packet->last_alert_log >= 1000000) {
+		switch_print_host(packet->last_address, host, sizeof(host));
+		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR,
+							"Inject DoS of %s packets detected! PPS: [%u] (last packet from: [%s])\n",
+								packet->name, packet->pps, host);
+
+		packet->last_alert_log = now;
+	}
+
+	return;
+}
+
+#define INJECT_DOS_PPS_RTP_ALERT_THRESHOLD 40000 /* accounts with a surplus for high res, high fps VP8 video */
+#define INJECT_DOS_PPS_OTHER_ALERT_THRESHOLD 250
+#define INJECT_DOS_PPS_STUN_REJECT_THRESHOLD 500 /* we don't expect more STUN packets arrving within a second */
+
+static inline void switch_rtp_inject_dos_wipe_recv_msg(switch_rtp_t *rtp_session, switch_size_t *bytes)
+{
+	memset(&rtp_session->recv_msg, 0, sizeof(rtp_session->recv_msg));
+	*bytes = 0;
+
+	return;
+}
+
+/* Count one datagram of a category. Fixed work and no clock read: the one-second windows
+ * are opened and closed by switch_rtp_inject_dos_tick() once per receive call. */
+static void switch_rtp_inject_dos_check(switch_rtp_t *rtp_session, switch_rtp_inject_dos_packet_t *packet)
+{
+	if (!packet->pps) {
+		/* First datagram after an idle window: the rate follows the count until a full window
+		 * has passed, and the window opens at the next maintenance. */
+		packet->init = 1;
+		packet->ts = 0;
+	}
+
+	if (packet->count < UINT32_MAX) {
+		packet->count++;
+	}
+
+	if (packet->init) {
+		packet->pps = packet->count;
+	}
+
+	switch_cp_addr(packet->last_address, rtp_session->from_addr);
+	rtp_session->inject_dos.maintain = 1;
+
+	return;
+}
+
+/* Advance one category's window to now. Returns whether the category is still active. */
+static switch_bool_t switch_rtp_inject_dos_window(switch_rtp_inject_dos_packet_t *packet, switch_time_t now)
+{
+	if (!packet->count && !packet->pps) {
+		packet->init = 0;
+		packet->ts = 0;
+		return SWITCH_FALSE;
+	}
+
+	if (!packet->ts || now < packet->ts) {
+		packet->ts = now;
+	} else if (now - packet->ts >= 1000000) {
+		packet->pps = packet->count;
+		packet->count = 0;
+		packet->init = 0;
+		packet->ts = now;
+	}
+
+	return SWITCH_TRUE;
+}
+
+static inline void switch_rtp_inject_auto_adj_lru_unlink(switch_rtp_inject_dos_packet_t *packet, switch_rtp_inject_auto_adj_source_t *src)
+{
+	if (src->lru_prev) {
+		src->lru_prev->lru_next = src->lru_next;
+	} else {
+		packet->lru_head = src->lru_next;
+	}
+
+	if (src->lru_next) {
+		src->lru_next->lru_prev = src->lru_prev;
+	} else {
+		packet->lru_tail = src->lru_prev;
+	}
+
+	src->lru_prev = NULL;
+	src->lru_next = NULL;
+}
+
+static inline void switch_rtp_inject_auto_adj_lru_append_tail(switch_rtp_inject_dos_packet_t *packet, switch_rtp_inject_auto_adj_source_t *src)
+{
+	src->lru_prev = packet->lru_tail;
+	src->lru_next = NULL;
+
+	if (packet->lru_tail) {
+		packet->lru_tail->lru_next = src;
+	} else {
+		packet->lru_head = src;
+	}
+
+	packet->lru_tail = src;
+}
+
+static inline uint32_t switch_rtp_inject_auto_adj_home(const switch_rtp_inject_auto_adj_table_t *table, const char *key)
+{
+	uint32_t h = 2166136261U ^ table->seed;
+	size_t i;
+
+	/* Only the part of the key an entry can hold, as compared below. */
+	for (i = 0; i < sizeof(((switch_rtp_inject_auto_adj_source_t *)0)->key) - 1 && key[i]; i++) {
+		h ^= (unsigned char)key[i];
+		h *= 16777619U;
+	}
+
+	h ^= h >> 16;
+	h *= 0x85ebca6bU;
+	h ^= h >> 13;
+	h *= 0xc2b2ae35U;
+	h ^= h >> 16;
+
+	return h & (RTP_AUTO_ADJ_SOURCE_SLOTS - 1);
+}
+
+static switch_rtp_inject_auto_adj_table_t *switch_rtp_inject_auto_adj_table_new(switch_memory_pool_t *pool)
+{
+	switch_rtp_inject_auto_adj_table_t *table = switch_core_alloc(pool, sizeof(*table));
+	int i;
+
+	if (!table) {
+		return NULL;
+	}
+
+	for (i = RTP_AUTO_ADJ_SOURCES_MAX - 1; i >= 0; i--) {
+		table->entries[i].lru_next = table->free_list;
+		table->free_list = &table->entries[i];
+	}
+
+	table->seed = ((uint32_t)switch_rand() << 16) ^ (uint32_t)switch_rand();
+
+	return table;
+}
+
+/* Finds a tracked source, or with insert set, starts tracking it. NULL when it is not tracked
+ * and, for an insert, when every entry is in use or its probe slots are all taken. */
+static switch_rtp_inject_auto_adj_source_t *switch_rtp_inject_auto_adj_find(switch_rtp_inject_dos_packet_t *packet,
+	const char *src_host, switch_bool_t insert)
+{
+	switch_rtp_inject_auto_adj_table_t *table = packet->auto_adj_sources;
+	switch_rtp_inject_auto_adj_source_t *src;
+	uint32_t home, i, slot;
+	int free_slot = -1;
+
+	if (!table) {
+		return NULL;
+	}
+
+	home = switch_rtp_inject_auto_adj_home(table, src_host);
+
+	for (i = 0; i < RTP_AUTO_ADJ_SOURCE_PROBES; i++) {
+		uint16_t value;
+
+		slot = (home + i) & (RTP_AUTO_ADJ_SOURCE_SLOTS - 1);
+		value = table->slots[slot];
+
+		if (value == RTP_AUTO_ADJ_SLOT_EMPTY) {
+			if (free_slot < 0) {
+				free_slot = (int)slot;
+			}
+			break;
+		}
+
+		if (value == RTP_AUTO_ADJ_SLOT_TOMBSTONE) {
+			if (free_slot < 0) {
+				free_slot = (int)slot;
+			}
+			continue;
+		}
+
+		src = &table->entries[value - 1];
+		if (!strncmp(src->key, src_host, sizeof(src->key) - 1)) {
+			return src;
+		}
+	}
+
+	if (!insert || free_slot < 0 || !table->free_list) {
+		return NULL;
+	}
+
+	src = table->free_list;
+	table->free_list = src->lru_next;
+	memset(src, 0, sizeof(*src));
+	switch_copy_string(src->key, src_host, sizeof(src->key));
+	src->slot = (uint16_t)free_slot;
+	table->slots[free_slot] = (uint16_t)(src - table->entries) + 1;
+	switch_rtp_inject_auto_adj_lru_append_tail(packet, src);
+	packet->auto_adj_sources_count++;
+
+	return src;
+}
+
+static void switch_rtp_inject_auto_adj_remove(switch_rtp_inject_dos_packet_t *packet, switch_rtp_inject_auto_adj_source_t *src)
+{
+	switch_rtp_inject_auto_adj_table_t *table = packet->auto_adj_sources;
+	uint32_t slot = src->slot, i;
+
+	switch_rtp_inject_auto_adj_lru_unlink(packet, src);
+	table->slots[slot] = RTP_AUTO_ADJ_SLOT_TOMBSTONE;
+
+	/* A tombstone followed by an empty slot ends no live probe sequence, so it can be emptied,
+	 * and so can the tombstones before it; at most one probe span is walked. */
+	for (i = 0; i < RTP_AUTO_ADJ_SOURCE_PROBES; i++) {
+		uint32_t next = (slot + 1) & (RTP_AUTO_ADJ_SOURCE_SLOTS - 1);
+
+		if (table->slots[slot] != RTP_AUTO_ADJ_SLOT_TOMBSTONE || table->slots[next] != RTP_AUTO_ADJ_SLOT_EMPTY) {
+			break;
+		}
+
+		table->slots[slot] = RTP_AUTO_ADJ_SLOT_EMPTY;
+		slot = (slot - 1) & (RTP_AUTO_ADJ_SOURCE_SLOTS - 1);
+	}
+
+	src->lru_next = table->free_list;
+	table->free_list = src;
+	packet->auto_adj_sources_count--;
+}
+
+/* Counts a datagram from a source outside the SDP address while the opt-in learning window is
+ * open; TRUE when it is to be rejected. A source that cannot be tracked is rejected rather than
+ * admitted uncounted, and no tracked source is evicted to make room. */
+static switch_bool_t switch_rtp_inject_auto_adj_check(switch_rtp_t *rtp_session, switch_rtp_inject_dos_packet_t *packet,
+	const char *src_host, switch_time_t now)
+{
+	switch_rtp_inject_auto_adj_source_t *src = switch_rtp_inject_auto_adj_find(packet, src_host, SWITCH_TRUE);
+
+	if (!src) {
+		packet->auto_adj_untracked++;
+
+		return SWITCH_TRUE;
+	}
+
+	if (src != packet->lru_tail) {
+		switch_rtp_inject_auto_adj_lru_unlink(packet, src);
+		switch_rtp_inject_auto_adj_lru_append_tail(packet, src);
+	}
+
+	src->last_seen = now;
+
+	if (!src->ts) {
+		src->ts = now;
+	}
+
+	if (!src->pppt) {
+		src->init = 1;
+		src->ts = now;
+	}
+
+	src->count++;
+
+	if (now - src->ts >= switch_rtp_inject_ptime_us(rtp_session)) {
+		src->pppt = src->count;
+		src->count = 0;
+		src->init = 0;
+		src->ts = now;
+	}
+
+	if (src->init) {
+		src->pppt = src->count;
+	}
+
+	return src->pppt >= rtp_session->inject_dos.packet_not_advertised_reject_thr ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+/* The packet time in microseconds. ms_per_packet holds milliseconds after a creation with
+ * SWITCH_RTP_FLAG_USE_MILLISECONDS_PER_PACKET and microseconds after an interval change, with the
+ * flag still set, so the unit is recorded where each value is written. */
+static inline switch_time_t switch_rtp_inject_ptime_us(switch_rtp_t *rtp_session)
+{
+	return rtp_session->inject_dos.ptime_us;
+}
+
+/* A whole decimal number in [0, max]: digits only, no sign, spaces or fraction. */
+static switch_bool_t switch_rtp_parse_config_uint(const char *str, uint32_t max, uint32_t *value)
+{
+	uint64_t v = 0;
+	const char *p;
+
+	if (zstr(str)) {
+		return SWITCH_FALSE;
+	}
+
+	for (p = str; *p; p++) {
+		if (*p < '0' || *p > '9') {
+			return SWITCH_FALSE;
+		}
+
+		v = v * 10 + (uint64_t)(*p - '0');
+
+		if (v > max) {
+			return SWITCH_FALSE;
+		}
+	}
+
+	*value = (uint32_t)v;
+
+	return SWITCH_TRUE;
+}
+
+/* Reads the learning-window settings, once, before the session is published; changing the
+ * channel variables later has no effect on the session. Both apply to RTP learning on calls
+ * without ICE while the auto-adjust window is open:
+ *
+ * rtp_auto_adjustment_wait_for_advertised_ms: whole milliseconds, 0..4294967. A source other than
+ * the SDP (advertised) address may still move the media, but the window then stays open until
+ * the advertised address sends (the media moves back and the window closes) or this long has
+ * passed since the latest move.
+ *
+ * rtp_packet_not_advertised_reject_threshold: 0, or 5..65535 packets per packet time. A source IP
+ * other than the advertised one that reaches this rate is dropped instead of counted toward
+ * learning; so is a source the bounded source table cannot track. Needs a packet time.
+ *
+ * Unset or 0 leaves a feature off. A value that is not valid leaves it off with a warning. An
+ * enabled threshold without its source table rejects every untracked source and says so. */
+static void switch_rtp_inject_auto_adj_configure(switch_rtp_t *rtp_session, switch_channel_t *channel, switch_bool_t table_fails)
+{
+	switch_rtp_inject_dos_packet_t *packet = &rtp_session->inject_dos.rtp;
+	const char *var;
+	uint32_t value;
+
+	rtp_session->autoadj_wait_for_advertised_interval = 0;
+	rtp_session->inject_dos.packet_not_advertised_reject_thr = 0;
+	packet->auto_adj_sources = NULL;
+	packet->lru_head = NULL;
+	packet->lru_tail = NULL;
+	packet->auto_adj_sources_count = 0;
+	packet->auto_adj_untracked = 0;
+
+	if (!channel) {
+		return;
+	}
+
+	if (!zstr(var = switch_channel_get_variable(channel, "rtp_auto_adjustment_wait_for_advertised_ms"))) {
+		if (switch_rtp_parse_config_uint(var, UINT32_MAX / 1000, &value)) {
+			rtp_session->autoadj_wait_for_advertised_interval = value * 1000;
+		} else {
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_WARNING,
+				"Ignoring rtp_auto_adjustment_wait_for_advertised_ms [%s]: not a whole number of milliseconds in [0, %u]; "
+				"not waiting for the advertised address\n", var, UINT32_MAX / 1000);
+		}
+	}
+
+	if (!zstr(var = switch_channel_get_variable(channel, "rtp_packet_not_advertised_reject_threshold"))) {
+		if (!switch_rtp_parse_config_uint(var, UINT16_MAX, &value) || (value && value < RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN)) {
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_WARNING,
+				"Ignoring rtp_packet_not_advertised_reject_threshold [%s]: not 0 or a whole number in [%d, %d]; feature not enabled\n",
+				var, RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN, UINT16_MAX);
+		} else if (value && !switch_rtp_inject_ptime_us(rtp_session)) {
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_WARNING,
+				"Ignoring rtp_packet_not_advertised_reject_threshold [%s]: the session has no packet time; feature not enabled\n", var);
+		} else if (value) {
+			rtp_session->inject_dos.packet_not_advertised_reject_thr = (uint16_t)value;
+			packet->auto_adj_sources = table_fails ? NULL : switch_rtp_inject_auto_adj_table_new(rtp_session->pool);
+
+			if (!packet->auto_adj_sources) {
+				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_ERROR,
+					"No source table for rtp_packet_not_advertised_reject_threshold; the learning check rejects every "
+					"untracked source outside the SDP address\n");
+			}
+		}
+	}
+}
+
+static switch_time_t switch_rtp_inject_auto_adj_age_limit(uint32_t count, switch_time_t ptime_us)
+{
+	switch_time_t age_limit;
+	switch_time_t safe_min;
+
+	if (count <= RTP_AUTO_ADJ_SOURCE_PRESSURE_LOW) {
+		age_limit = RTP_AUTO_ADJ_SOURCE_AGE_LIMIT_MAX_US;
+	} else if (count >= RTP_AUTO_ADJ_SOURCE_PRESSURE_HIGH) {
+		age_limit = RTP_AUTO_ADJ_SOURCE_AGE_LIMIT_MIN_US;
+	} else {
+		age_limit = (switch_time_t)RTP_AUTO_ADJ_SOURCE_AGE_LIMIT_MAX_US -
+			((switch_time_t)(count - RTP_AUTO_ADJ_SOURCE_PRESSURE_LOW) *
+			 ((switch_time_t)RTP_AUTO_ADJ_SOURCE_AGE_LIMIT_MAX_US - (switch_time_t)RTP_AUTO_ADJ_SOURCE_AGE_LIMIT_MIN_US)) /
+			(RTP_AUTO_ADJ_SOURCE_PRESSURE_HIGH - RTP_AUTO_ADJ_SOURCE_PRESSURE_LOW);
+	}
+
+	safe_min = ptime_us * RTP_AUTO_ADJ_SOURCE_AGE_LIMIT_PTIME_FACTOR;
+	if (safe_min > age_limit) {
+		age_limit = safe_min;
+	}
+
+	return age_limit;
+}
+
+/* Removes up to RTP_AUTO_ADJ_SOURCE_EXPIRE_PER_STEP sources, oldest first. */
+static void switch_rtp_inject_auto_adj_cleanup(switch_rtp_inject_dos_packet_t *packet, switch_time_t ptime_us, switch_time_t now)
+{
+	switch_rtp_inject_auto_adj_source_t *src;
+	switch_time_t age_limit;
+	int expired;
+
+	if (!packet->auto_adj_sources || packet->auto_adj_sources_count == 0) {
+		return;
+	}
+
+	/* The age limit is taken from the occupancy at the start of the pass. */
+	age_limit = switch_rtp_inject_auto_adj_age_limit(packet->auto_adj_sources_count, ptime_us);
+
+	for (expired = 0; expired < RTP_AUTO_ADJ_SOURCE_EXPIRE_PER_STEP && (src = packet->lru_head) != NULL; expired++) {
+		if (now - src->last_seen <= age_limit) {
+			break;
+		}
+
+		switch_rtp_inject_auto_adj_remove(packet, src);
+	}
+}
+
+static void switch_rtp_inject_dos_maintain(switch_rtp_t *rtp_session, switch_time_t now)
+{
+	switch_rtp_inject_dos_t *dos = &rtp_session->inject_dos;
+	struct {
+		switch_rtp_inject_dos_packet_t *packet;
+		uint32_t alert_threshold;
+	} categories[] = {
+		{ &dos->rtp, INJECT_DOS_PPS_RTP_ALERT_THRESHOLD },
+		{ &dos->rtcp, INJECT_DOS_PPS_OTHER_ALERT_THRESHOLD },
+		{ &dos->dtls, INJECT_DOS_PPS_OTHER_ALERT_THRESHOLD },
+		{ &dos->stun, INJECT_DOS_PPS_OTHER_ALERT_THRESHOLD },
+		{ &dos->unknown, INJECT_DOS_PPS_OTHER_ALERT_THRESHOLD }
+	};
+	switch_bool_t active = SWITCH_FALSE;
+	size_t i;
+
+	dos->maintenance_runs++;
+
+	if (dos->maintain) {
+		for (i = 0; i < sizeof(categories) / sizeof(categories[0]); i++) {
+			if (switch_rtp_inject_dos_window(categories[i].packet, now)) {
+				active = SWITCH_TRUE;
+			}
+
+			if (categories[i].packet->pps > categories[i].alert_threshold) {
+				switch_rtp_inject_dos_alert_log(rtp_session, categories[i].packet, now);
+			}
+		}
+
+		dos->maintain = active ? 1 : 0;
+	}
+
+	if (dos->packet_not_advertised_reject_thr >= RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN) {
+		switch_rtp_inject_auto_adj_cleanup(&dos->rtp, switch_rtp_inject_ptime_us(rtp_session), now);
+	}
+}
+
+/* Runs where a receive pass finishes its admission checks, whatever it read: accepted,
+ * rejected or nothing, and on the retry-limit exit. Ordinary media with no rejected traffic and
+ * no tracked learning sources costs two tests here; otherwise one clock sample serves every
+ * category. */
+static inline switch_bool_t switch_rtp_inject_dos_due(switch_rtp_t *rtp_session)
+{
+	return (rtp_session->inject_dos.maintain || rtp_session->inject_dos.rtp.auto_adj_sources_count) ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
+static inline void switch_rtp_inject_dos_tick(switch_rtp_t *rtp_session)
+{
+	if (switch_rtp_inject_dos_due(rtp_session)) {
+		switch_rtp_inject_dos_maintain(rtp_session, rtp_session->inject_dos.clock_pin ?
+			rtp_session->inject_dos.clock_pin : switch_micro_time_now());
+	}
+}
+
+static switch_bool_t rtp_is_remote_address_advertised_host(switch_rtp_t *rtp_session, const char *tx_host)
+{
+	return (!zstr(rtp_session->remote_host_str) && !strcasecmp(rtp_session->remote_host_str, tx_host));
+}
+
 #define return_cng_frame() do_cng = 1; goto timer_check
+
+/* Charges one rejected datagram to the current public read; true while the read may still
+ * read the socket for another datagram. */
+static inline switch_bool_t rtp_read_reject_charge(switch_rtp_t *rtp_session)
+{
+	if (rtp_session->inject_dos.read_rejects_left) rtp_session->inject_dos.read_rejects_left--;
+	return rtp_session->inject_dos.read_rejects_left ? SWITCH_TRUE : SWITCH_FALSE;
+}
 
 static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t *bytes, switch_frame_flag_t *flags,
 									   payload_map_t **pmapP, switch_status_t poll_status, switch_bool_t return_jb_packet,
@@ -11674,7 +12620,10 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 	int tries = 0;
 	int block = 0;
 	int accelerate = 0;
-	int rejected_packets = 0;
+	int rejected_packets = 0; /* this call rejected a datagram */
+	int pass_rejected = 0;    /* this pass ended empty after rejecting datagrams */
+	int resume_wait = 0;
+	switch_time_t block_deadline = 0; /* end of the current blocking wait */
 
 	switch_assert(bytes);
 
@@ -11684,7 +12633,14 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 
  more:
 
-	tries++;
+	/* A blocking wait that a rejected datagram woke is not a retry: it goes on waiting until the
+	 * same deadline, so a flood can neither run the retries out (and reset the jitter buffer)
+	 * nor make the wait longer than an unflooded one. */
+	resume_wait = pass_rejected && block && block_deadline && switch_time_now() < block_deadline;
+	if (!resume_wait) {
+		tries++;
+	}
+	pass_rejected = 0;
 
 	if (tries > 20 && (!accelerate || tries > 100)) {
 		if (rtp_session->jb && !rtp_session->pause_jb && jb_valid(rtp_session)) {
@@ -11693,6 +12649,8 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 		rtp_session->punts++;
 		rtp_session->clean = 0;
 		*bytes = 0;
+		/* Datagrams counted before the retries ran out still need their window serviced. */
+		switch_rtp_inject_dos_tick(rtp_session);
 		return SWITCH_STATUS_BREAK;
 	}
 
@@ -11700,12 +12658,18 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 		int to = 20000;
 		int fdr = 0;
 
-		if (rtp_session->flags[SWITCH_RTP_FLAG_VIDEO]) {
-			to = 100000;
+		if (resume_wait) {
+			to = (int) (block_deadline - switch_time_now());
+			if (to < 0) to = 0;
 		} else {
-			if (rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] && rtp_session->timer.interval) {
-				to = rtp_session->timer.interval * 1000;
+			if (rtp_session->flags[SWITCH_RTP_FLAG_VIDEO]) {
+				to = 100000;
+			} else {
+				if (rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] && rtp_session->timer.interval) {
+					to = rtp_session->timer.interval * 1000;
+				}
 			}
+			block_deadline = switch_time_now() + to;
 		}
 
 		poll_status = switch_poll(rtp_session->read_pollfd, 1, &fdr, to);
@@ -11727,6 +12691,8 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 	rtp_session->has_rtp = 0;
 	rtp_session->has_ice = 0;
 	rtp_session->has_rtcp = 0;
+	rtp_session->has_dtls = 0;
+
 	switch_mutex_lock(rtp_session->ice_mutex);
 	if (rtp_session->dtls) {
 		rtp_session->dtls->bytes = 0;
@@ -11773,9 +12739,21 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 	rtp_session->has_rtp = 0;
 	rtp_session->has_ice = 0;
 	rtp_session->has_rtcp = 0;
+	rtp_session->has_dtls = 0;
 	memset(&rtp_session->last_rtp_hdr, 0, sizeof(rtp_session->last_rtp_hdr));
 
-	if (poll_status == SWITCH_STATUS_SUCCESS) {
+	if (rejected_packets) {
+		/* A rejected DTLS record must not stay attached to the next datagram. */
+		switch_mutex_lock(rtp_session->ice_mutex);
+		if (rtp_session->dtls) {
+			rtp_session->dtls->bytes = 0;
+			rtp_session->dtls->data = NULL;
+		}
+		switch_mutex_unlock(rtp_session->ice_mutex);
+	}
+
+	/* Once the public read has used its reject budget it takes nothing more from the socket. */
+	if (poll_status == SWITCH_STATUS_SUCCESS && rtp_session->inject_dos.read_rejects_left) {
 		status = switch_socket_recvfrom(rtp_session->from_addr, rtp_session->sock_input, 0, (void *) &rtp_session->recv_msg, bytes);
 	} else {
 		*bytes = 0;
@@ -11787,10 +12765,6 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 		/* version 2 probably rtp */
 		rtp_session->has_rtp = (rtp_session->recv_msg.header.version == 2);
 
-		if (rtp_session->media_timeout || rtp_session->ice.ice_user) {
-			rtp_session->last_media = switch_micro_time_now();
-		}
-
 		if ((*b >= 20) && (*b <= 64)) {
 			switch_mutex_lock(rtp_session->ice_mutex);
 			if (rtp_session->dtls) {
@@ -11799,6 +12773,8 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 			}
 
 			switch_mutex_unlock(rtp_session->ice_mutex);
+
+			rtp_session->has_dtls = 1;
 			rtp_session->has_ice = 0;
 			rtp_session->has_rtp = 0;
 			rtp_session->has_rtcp = 0;
@@ -11806,6 +12782,7 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 			rtp_session->has_ice = 1;
 			rtp_session->has_rtp = 0;
 			rtp_session->has_rtcp = 0;
+			rtp_session->has_dtls = 0;
 		} else {
 			if (rtp_session->flags[SWITCH_RTP_FLAG_RTCP_MUX]) {
 				switch(rtp_session->recv_msg.header.pt) {
@@ -11821,6 +12798,7 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 					rtp_session->has_rtcp = 1;
 					rtp_session->has_rtp = 0;
 					rtp_session->has_ice = 0;
+					rtp_session->has_dtls = 0;
 					break;
 				default:
 					if (rtp_session->rtcp_recv_msg_p && rtp_session->rtcp_recv_msg_p->header.version == 2 &&
@@ -11828,11 +12806,125 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 						rtp_session->has_rtcp = 1;
 						rtp_session->has_rtp = 0;
 						rtp_session->has_ice = 0;
+						rtp_session->has_dtls = 0;
 					}
 					break;
 				}
 			}
 		}
+
+		if (!rtp_session->flags[SWITCH_RTP_FLAG_UDPTL] &&
+			((!using_ice(rtp_session) && !(rtp_session->rtp_bugs & RTP_BUG_ACCEPT_ANY_PACKETS)) || using_ice(rtp_session))) {
+
+			if (!switch_cmp_addr(rtp_session->from_addr, rtp_session->remote_addr, SWITCH_FALSE)) {
+				/* got packet which seems to not belong to us, let's make more checks */
+				switch_rtp_inject_dos_packet_t *packet = NULL;
+
+				if ((rtp_session->has_rtp || rtp_session->has_rtcp) && !switch_rtp_test_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ)) {
+					/* it's RTP or RTCP (rtcpmux) packet and we aren't in auto-adjustment window anymore. Ignore it! */
+					if (rtp_session->has_rtp && rtp_session->ice.ice_user) {
+						/* The packet is dropped, but media arriving from a known candidate is still
+						 * evidence for an authenticated mid-call nomination of that candidate. */
+						switch_mutex_lock(rtp_session->ice_mutex);
+						ice_track_inbound_media_candidate(&rtp_session->ice, rtp_session->from_addr);
+						switch_mutex_unlock(rtp_session->ice_mutex);
+					}
+					packet = rtp_session->has_rtp ? &rtp_session->inject_dos.rtp : &rtp_session->inject_dos.rtcp;
+					switch_rtp_inject_dos_check(rtp_session, packet);
+					goto inject_dos_reject;
+				}
+
+				if (rtp_session->has_dtls && using_ice(rtp_session)) {
+					/* do_dtls() decides which tuples may feed the DTLS association: the current and
+					 * nominated ones, and the previous tuple for a bounded time after an ICE restart,
+					 * which is no longer on the candidate list. */
+					rtp_note_admitted_activity(rtp_session);
+					goto done_inject_dos_checks;
+				}
+
+				if (rtp_session->has_ice && using_ice(rtp_session)) {
+						/**
+						* check if this packet is being sourced from any of the ICE candidate,
+						* which currently exists on the ICE cand list.
+						* Accept it if exists.
+						**/
+
+					switch_rtp_ice_t *ice = &rtp_session->ice;
+					int i = 0;
+					char tmp_buf[80] = "";
+					const char *from_host = switch_get_addr(tmp_buf, sizeof(tmp_buf), rtp_session->from_addr);
+					uint16_t from_port = switch_sockaddr_get_port(rtp_session->from_addr);
+					int found = 0;
+
+					switch_mutex_lock(rtp_session->ice_mutex);
+
+					for (i = 0; ice->ice_params && i < ice->ice_params->cand_idx[ice->proto]; i++) {
+						if (!strcmp(ice->ice_params->cands[i][ice->proto].con_addr, from_host) &&
+							ice->ice_params->cands[i][ice->proto].con_port == from_port) {
+
+							/* this packet is already known legit ICE candidate, accept it! */
+							found++;
+							break;
+						}
+					}
+
+					switch_mutex_unlock(rtp_session->ice_mutex);
+
+					if (found) {
+						rtp_note_admitted_activity(rtp_session);
+						goto done_inject_dos_checks;
+					}
+
+						/**
+						* this can be malicious packet, but it can be also prflx candidate.
+						* Further along the path it's allowed to adjust to prflx candidate,
+						* so we can't simply ignore it here.
+						* Let's check the rate of those packets and decide.
+						**/
+					switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.stun);
+
+					if (rtp_session->inject_dos.stun.pps < INJECT_DOS_PPS_STUN_REJECT_THRESHOLD) {
+						rtp_note_admitted_activity(rtp_session);
+						goto done_inject_dos_checks;
+					}
+
+					goto inject_dos_reject;
+				} else if (rtp_session->has_dtls && non_ice_dtls_accepts_foreign_tuple(rtp_session)) {
+					rtp_note_admitted_activity(rtp_session);
+					goto done_inject_dos_checks;
+				} else if (rtp_session->has_dtls || rtp_session->has_ice) {
+					/* we don't expect STUN/DTLS if not using ICE. Ignore it! */
+					packet = rtp_session->has_dtls ? &rtp_session->inject_dos.dtls : &rtp_session->inject_dos.stun;
+					switch_rtp_inject_dos_check(rtp_session, packet);
+					goto inject_dos_reject;
+				}
+
+				if (!rtp_session->has_rtp && !rtp_session->has_rtcp) {
+					/* we don't want any other non-rtp packet at all. Ignore it! */
+					switch_rtp_inject_dos_check(rtp_session, &rtp_session->inject_dos.unknown);
+					goto inject_dos_reject;
+				}
+			}
+
+			if (!using_ice(rtp_session) && rtp_session->has_rtp && switch_rtp_test_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ) &&
+					(rtp_session->inject_dos.packet_not_advertised_reject_thr >= RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN ||
+					rtp_session->autoadj_wait_for_advertised_interval)) {
+				switch_get_addr(rtp_session->from_host_str, sizeof(rtp_session->from_host_str), rtp_session->from_addr);
+
+				/* being in auto-adjustment window, for packets from a source not advertised in SDP, track per-source packets-per-ptime and discard packets from sources exceeding the threshold */
+				if (rtp_session->inject_dos.packet_not_advertised_reject_thr >= RTP_PACKET_NOT_ADVERTISED_REJECT_THR_MIN &&
+						!rtp_is_remote_address_advertised_host(rtp_session, rtp_session->from_host_str)) {
+					/* Per-ptime windows need the time of each packet. */
+					switch_time_t learn_now = rtp_session->inject_dos.clock_pin ? rtp_session->inject_dos.clock_pin : switch_micro_time_now();
+
+					if (switch_rtp_inject_auto_adj_check(rtp_session, &rtp_session->inject_dos.rtp, rtp_session->from_host_str, learn_now)) {
+						goto inject_dos_reject;
+					}
+				}
+			}
+		}
+
+		rtp_note_admitted_activity(rtp_session);
 
 		if (rtp_session->has_rtp || rtp_session->flags[SWITCH_RTP_FLAG_UDPTL]) {
 			rtp_session->missed_count = 0;
@@ -11881,11 +12973,13 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 									  ntohs(rtp_session->recv_msg.header.seq), ntohl(rtp_session->last_rtp_hdr.ts), rtp_session->last_rtp_hdr.pt);
 					*bytes = 0;
 					/* Bound rejection draining to packets already queued. */
-					if (++rejected_packets < RTP_MAX_REJECTED_PACKETS_PER_READ && rtp_session->read_pollfd) {
+					rejected_packets = 1;
+					if (rtp_read_reject_charge(rtp_session) && rtp_session->read_pollfd) {
 						rejected_poll_status = switch_poll(rtp_session->read_pollfd, 1, &fdr, 0);
 						if (rejected_poll_status == SWITCH_STATUS_SUCCESS) goto recv_again;
 						if (retry_rejected && rejected_poll_status == SWITCH_STATUS_TIMEOUT) *retry_rejected = SWITCH_TRUE;
 					}
+					pass_rejected = 1;
 				}
 			}
 
@@ -11968,6 +13062,41 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 			}
 		}
 	}
+
+	goto done_inject_dos_checks;
+
+ inject_dos_reject:
+	/* Consume a rejected datagram the way a rejected payload type is consumed: read what is
+	 * already queued, within the same per-call budget, and otherwise finish as an empty read so
+	 * the caller's timing, RTCP and ICE service still run for this cycle. */
+	switch_rtp_inject_dos_wipe_recv_msg(rtp_session, bytes);
+	rtp_session->inject_dos.rejected++;
+	if (rtp_session->has_dtls) {
+		switch_mutex_lock(rtp_session->ice_mutex);
+		if (rtp_session->dtls) {
+			rtp_session->dtls->bytes = 0;
+			rtp_session->dtls->data = NULL;
+		}
+		switch_mutex_unlock(rtp_session->ice_mutex);
+	}
+	rtp_session->has_rtp = 0;
+	rtp_session->has_ice = 0;
+	rtp_session->has_rtcp = 0;
+	rtp_session->has_dtls = 0;
+
+	rejected_packets = 1;
+	if (rtp_read_reject_charge(rtp_session) && rtp_session->read_pollfd) {
+		int fdr = 0;
+		switch_status_t rejected_poll_status = switch_poll(rtp_session->read_pollfd, 1, &fdr, 0);
+
+		if (rejected_poll_status == SWITCH_STATUS_SUCCESS) goto recv_again;
+		if (retry_rejected && rejected_poll_status == SWITCH_STATUS_TIMEOUT) *retry_rejected = SWITCH_TRUE;
+	}
+	pass_rejected = 1;
+
+ done_inject_dos_checks:
+
+	switch_rtp_inject_dos_tick(rtp_session);
 
 	if (!rtp_session->vb && (!rtp_session->jb || rtp_session->pause_jb || !jb_valid(rtp_session))) {
 		if (*bytes > rtp_header_len && (rtp_session->has_rtp && check_recv_payload(rtp_session))) {
@@ -12508,14 +13637,17 @@ fork_end:
 
 	if (!*bytes || rtp_session->has_rtp) {
 
-		if (rtp_session->jb && !rtp_session->pause_jb && jb_valid(rtp_session)) {
+		/* A read that only fills the jitter buffer (return_jb_packet false) never takes a packet
+		 * out of it, also when it ends empty after rejected datagrams. */
+		if (return_jb_packet && rtp_session->jb && !rtp_session->pause_jb && jb_valid(rtp_session)) {
 			switch_status_t jstatus = switch_jb_get_packet(rtp_session->jb, (switch_rtp_packet_t *) &rtp_session->recv_msg, bytes);
 
 			status = jstatus;
 
 			switch(jstatus) {
 			case SWITCH_STATUS_MORE_DATA:
-				if (rtp_session->punts < 4) {
+				/* No blocking wait once the read's reject budget is used up. */
+				if (rtp_session->punts < 4 && rtp_session->inject_dos.read_rejects_left) {
 					block = 1;
 					goto more;
 				}
@@ -13458,6 +14590,7 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 	int read_loops = 0;
 	int slept = 0;
 	switch_bool_t got_jb = SWITCH_FALSE;
+	switch_bool_t remote_addr_advertised = SWITCH_FALSE;
 
 	if (!switch_rtp_ready(rtp_session)) {
 		return -1;
@@ -13473,6 +14606,7 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 	poll_sec = rtp_session->poll_timeout_s;
 
 	READ_INC(rtp_session);
+	rtp_session->inject_dos.read_rejects_left = RTP_MAX_REJECTED_PACKETS_PER_READ;
 
 	//io_flags = io_flags | SWITCH_IO_FLAG_NOBLOCK;
 	//rtp_session->flags[SWITCH_RTP_FLAG_AUTOADJ] = 1;
@@ -13492,6 +14626,13 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 		int got_rtp_poll = 0;
 
 		bytes = 0;
+
+		/* A read that has used its reject budget ends here instead of going round again
+		 * (DATAWAIT, a late timed read): it would only find the socket readable and take
+		 * nothing from it. The next read starts with a new budget. */
+		if (!rtp_session->inject_dos.read_rejects_left) {
+			return_cng_frame();
+		}
 
 		if (rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] &&
 			!(io_flags & SWITCH_IO_FLAG_BUNDLE_DRAIN) &&
@@ -13526,6 +14667,13 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 						read_pretriggered = 1;
 						break;
 					}
+
+					/* After this read's own result is handled: once the public read has used its
+					 * reject budget, a sender that keeps the socket readable must not keep this
+					 * drain going. */
+					if (!rtp_session->inject_dos.read_rejects_left) {
+						break;
+					}
 				}
 
 			} else if ((rtp_session->flags[SWITCH_RTP_FLAG_AUTOFLUSH] || rtp_session->flags[SWITCH_RTP_FLAG_STICKY_FLUSH])) {
@@ -13536,6 +14684,7 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 						ret = -1;
 						goto end;
 					}
+
 					if ((*flags & SFF_RTCP)) {
 						*flags &= ~SFF_RTCP;
 						has_rtcp = 1;
@@ -13894,6 +15043,120 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 			goto end;
 		}
 
+		/* ignore packets not meant for us unless the auto-adjust window is open (ice mode has its own alternatives to this) */
+#ifdef IGNORE_CN_AUTOADJUST
+		if (!using_ice(rtp_session) && bytes) {
+			if (rtp_session->flags[SWITCH_RTP_FLAG_AUTOADJ]) {
+				if (rtp_session->last_rtp_hdr.pt == rtp_session->cng_pt || rtp_session->last_rtp_hdr.pt == 13) {
+					goto recvfrom;
+
+				}
+			} else if (!(rtp_session->rtp_bugs & RTP_BUG_ACCEPT_ANY_PACKETS) && !switch_cmp_addr(rtp_session->rtp_from_addr, rtp_session->remote_addr, SWITCH_FALSE)) {
+				goto recvfrom;
+			}
+		}
+#else
+		if (!using_ice(rtp_session) && bytes) {
+			if (!rtp_session->flags[SWITCH_RTP_FLAG_AUTOADJ] && !(rtp_session->rtp_bugs & RTP_BUG_ACCEPT_ANY_PACKETS) && !switch_cmp_addr(rtp_session->rtp_from_addr, rtp_session->remote_addr, SWITCH_FALSE)) {
+				goto recvfrom;
+			}
+		}
+#endif
+
+		remote_addr_advertised = SWITCH_FALSE;
+
+		if (bytes >= 5 && rtp_session->autoadj_wait_for_advertised_interval && switch_rtp_test_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ) &&
+				!using_ice(rtp_session) && !(rtp_session->rtp_bugs & RTP_BUG_ACCEPT_ANY_PACKETS)) {
+			/* Decide from the source the adjustment below moves to. from_host_str is written only for
+			 * RTP on the learning path, so it can name an earlier datagram (UDPTL never writes it). */
+			char from_host[64];
+
+			remote_addr_advertised = rtp_is_remote_address_advertised_host(rtp_session,
+				switch_get_addr(from_host, sizeof(from_host), rtp_session->rtp_from_addr));
+		}
+
+		if (bytes >= 5 && rtp_session->flags[SWITCH_RTP_FLAG_AUTOADJ] && switch_sockaddr_get_port(rtp_session->rtp_from_addr)) {
+			const char *rtp_auto_adjust_always = NULL;
+			if (channel) {
+				rtp_auto_adjust_always = switch_channel_get_variable(channel, "rtp_auto_adjust_always");
+			}
+
+			if (!switch_cmp_addr(rtp_session->rtp_from_addr, rtp_session->remote_addr, SWITCH_FALSE)) {
+				if (++rtp_session->autoadj_tally >= rtp_session->autoadj_threshold || (rtp_session->autoadj_wait_for_advertised_interval && remote_addr_advertised)) {
+					const char *err;
+					uint32_t old = rtp_session->eff_remote_port;
+					const char *tx_host;
+					const char *old_host;
+					char bufa[50], bufb[50];
+					char adj_port[6];
+
+					tx_host = switch_get_addr(bufa, sizeof(bufa), rtp_session->rtp_from_addr);
+					old_host = switch_get_addr(bufb, sizeof(bufb), rtp_session->remote_addr);
+
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_INFO,
+									  "Auto Changing %s port from %s:%u to %s:%u\n", rtp_type(rtp_session), old_host, old, tx_host,
+									  switch_sockaddr_get_port(rtp_session->rtp_from_addr));
+
+					rtp_session->autoadj_last_ts = switch_time_now();
+
+					if (channel) {
+						char varname[80] = "";
+
+						switch_snprintf(varname, sizeof(varname), "remote_%s_ip_reported", rtp_type(rtp_session));
+						switch_channel_set_variable(channel, varname, switch_channel_get_variable(channel, "remote_media_ip"));
+
+						switch_snprintf(varname, sizeof(varname), "remote_%s_ip", rtp_type(rtp_session));
+						switch_channel_set_variable(channel, varname, tx_host);
+
+						switch_snprintf(varname, sizeof(varname), "remote_%s_port_reported", rtp_type(rtp_session));
+						switch_snprintf(adj_port, sizeof(adj_port), "%u", switch_sockaddr_get_port(rtp_session->rtp_from_addr));
+						switch_channel_set_variable(channel, varname, switch_channel_get_variable(channel, "remote_media_port"));
+
+						switch_snprintf(varname, sizeof(varname), "remote_%s_port", rtp_type(rtp_session));
+						switch_channel_set_variable(channel, varname, adj_port);
+
+						switch_snprintf(varname, sizeof(varname), "rtp_auto_adjust_%s", rtp_type(rtp_session));
+						switch_channel_set_variable(channel, varname, "true");
+					}
+
+					rtp_session->auto_adj_used = 1;
+					switch_rtp_set_remote_address(rtp_session, tx_host, switch_sockaddr_get_port(rtp_session->rtp_from_addr), 0, SWITCH_FALSE, &err);
+					if ((!zstr(rtp_auto_adjust_always) && switch_true(rtp_auto_adjust_always)) || (rtp_session->rtp_bugs & RTP_BUG_ALWAYS_AUTO_ADJUST)) {
+						switch_rtp_set_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ);
+						switch_rtp_set_flag(rtp_session, SWITCH_RTP_FLAG_RTCP_AUTOADJ);
+					} else if (!rtp_session->autoadj_wait_for_advertised_interval || remote_addr_advertised) {
+						switch_rtp_clear_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ);
+					}
+
+					if (rtp_session->ice.ice_user) {
+						rtp_session->ice.addr = rtp_session->remote_addr;
+					}
+				}
+			} else {
+				if ((!zstr(rtp_auto_adjust_always) && switch_true(rtp_auto_adjust_always)) || (rtp_session->rtp_bugs & RTP_BUG_ALWAYS_AUTO_ADJUST) ||
+					(rtp_session->autoadj_wait_for_advertised_interval && !remote_addr_advertised)) {
+					switch_rtp_set_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ);
+					switch_rtp_set_flag(rtp_session, SWITCH_RTP_FLAG_RTCP_AUTOADJ);
+				} else {
+					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG1, "Correct %s ip/port confirmed.\n", rtp_type(rtp_session));
+					switch_rtp_clear_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ);
+				}
+
+				rtp_session->auto_adj_used = 0;
+			}
+		}
+
+		if (bytes >= 5 && rtp_session->flags[SWITCH_RTP_FLAG_AUTOADJ] && !(rtp_session->rtp_bugs & RTP_BUG_ALWAYS_AUTO_ADJUST) && rtp_session->autoadj_window) {
+			if ((!rtp_session->autoadj_wait_for_advertised_interval || remote_addr_advertised) && --rtp_session->autoadj_window == 0) {
+				switch_rtp_clear_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ);
+			} else if (rtp_session->autoadj_wait_for_advertised_interval && !remote_addr_advertised && rtp_session->autoadj_last_ts &&
+							switch_time_now() - rtp_session->autoadj_last_ts >= rtp_session->autoadj_wait_for_advertised_interval) {
+
+				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_INFO, "Closing auto-adjustment window after [%dms]", rtp_session->autoadj_wait_for_advertised_interval / 1000);
+				switch_rtp_clear_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ);
+			}
+		}
+
 		check = !bytes;
 
 		if (rtp_session->flags[SWITCH_RTP_FLAG_FLUSH]) {
@@ -13933,96 +15196,6 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 			*flags |= SFF_NOT_AUDIO;
 		} else {
 			*flags &= ~SFF_NOT_AUDIO; /* If this flag was already set, make sure to remove it when we get real audio */
-		}
-
-		/* ignore packets not meant for us unless the auto-adjust window is open (ice mode has its own alternatives to this) */
-#ifdef IGNORE_CN_AUTOADJUST
-		if (!using_ice(rtp_session) && bytes) {
-			if (rtp_session->flags[SWITCH_RTP_FLAG_AUTOADJ]) {
-				if (rtp_session->last_rtp_hdr.pt == rtp_session->cng_pt || rtp_session->last_rtp_hdr.pt == 13) {
-					goto recvfrom;
-
-				}
-			} else if (!(rtp_session->rtp_bugs & RTP_BUG_ACCEPT_ANY_PACKETS) && !switch_cmp_addr(rtp_session->rtp_from_addr, rtp_session->remote_addr, SWITCH_FALSE)) {
-				goto recvfrom;
-			}
-		}
-#else
-		if (!using_ice(rtp_session) && bytes) {
-			if (!rtp_session->flags[SWITCH_RTP_FLAG_AUTOADJ] && !(rtp_session->rtp_bugs & RTP_BUG_ACCEPT_ANY_PACKETS) && !switch_cmp_addr(rtp_session->rtp_from_addr, rtp_session->remote_addr, SWITCH_FALSE)) {
-				goto recvfrom;
-			}
-		}
-#endif
-
-		if (bytes && rtp_session->flags[SWITCH_RTP_FLAG_AUTOADJ] && switch_sockaddr_get_port(rtp_session->rtp_from_addr)) {
-			const char *rtp_auto_adjust_always = NULL;
-			if (channel) {
-				rtp_auto_adjust_always = switch_channel_get_variable(channel, "rtp_auto_adjust_always");
-			}
-			if (!switch_cmp_addr(rtp_session->rtp_from_addr, rtp_session->remote_addr, SWITCH_FALSE)) {
-				if (++rtp_session->autoadj_tally >= rtp_session->autoadj_threshold) {
-					const char *err;
-					uint32_t old = rtp_session->remote_port;
-					const char *tx_host;
-					const char *old_host;
-					char bufa[50], bufb[50];
-					char adj_port[6];
-
-					tx_host = switch_get_addr(bufa, sizeof(bufa), rtp_session->rtp_from_addr);
-					old_host = switch_get_addr(bufb, sizeof(bufb), rtp_session->remote_addr);
-
-					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_INFO,
-									  "Auto Changing %s port from %s:%u to %s:%u\n", rtp_type(rtp_session), old_host, old, tx_host,
-									  switch_sockaddr_get_port(rtp_session->rtp_from_addr));
-
-					if (channel) {
-						char varname[80] = "";
-
-						switch_snprintf(varname, sizeof(varname), "remote_%s_ip_reported", rtp_type(rtp_session));
-						switch_channel_set_variable(channel, varname, switch_channel_get_variable(channel, "remote_media_ip"));
-
-						switch_snprintf(varname, sizeof(varname), "remote_%s_ip", rtp_type(rtp_session));
-						switch_channel_set_variable(channel, varname, tx_host);
-
-						switch_snprintf(varname, sizeof(varname), "remote_%s_port_reported", rtp_type(rtp_session));
-						switch_snprintf(adj_port, sizeof(adj_port), "%u", switch_sockaddr_get_port(rtp_session->rtp_from_addr));
-						switch_channel_set_variable(channel, varname, switch_channel_get_variable(channel, "remote_media_port"));
-
-						switch_snprintf(varname, sizeof(varname), "remote_%s_port", rtp_type(rtp_session));
-						switch_channel_set_variable(channel, varname, adj_port);
-
-						switch_snprintf(varname, sizeof(varname), "rtp_auto_adjust_%s", rtp_type(rtp_session));
-						switch_channel_set_variable(channel, varname, "true");
-					}
-					rtp_session->auto_adj_used = 1;
-					switch_rtp_set_remote_address(rtp_session, tx_host, switch_sockaddr_get_port(rtp_session->rtp_from_addr), 0, SWITCH_FALSE, &err);
-					if ((!zstr(rtp_auto_adjust_always) && switch_true(rtp_auto_adjust_always)) || (rtp_session->rtp_bugs & RTP_BUG_ALWAYS_AUTO_ADJUST)) {
-						switch_rtp_set_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ);
-						switch_rtp_set_flag(rtp_session, SWITCH_RTP_FLAG_RTCP_AUTOADJ);
-					} else {
-						switch_rtp_clear_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ);
-					}
-					if (rtp_session->ice.ice_user) {
-						rtp_session->ice.addr = rtp_session->remote_addr;
-					}
-				}
-			} else {
-				if ((!zstr(rtp_auto_adjust_always) && switch_true(rtp_auto_adjust_always)) || (rtp_session->rtp_bugs & RTP_BUG_ALWAYS_AUTO_ADJUST)) {
-					switch_rtp_set_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ);
-					switch_rtp_set_flag(rtp_session, SWITCH_RTP_FLAG_RTCP_AUTOADJ);
-				} else {
-					switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG1, "Correct %s ip/port confirmed.\n", rtp_type(rtp_session));
-					switch_rtp_clear_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ);
-				}
-				rtp_session->auto_adj_used = 0;
-			}
-		}
-
-		if (bytes && !(rtp_session->rtp_bugs & RTP_BUG_ALWAYS_AUTO_ADJUST) && rtp_session->autoadj_window) {
-			if (--rtp_session->autoadj_window == 0) {
-				switch_rtp_clear_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ);
-			}
 		}
 
 		if (rtp_session->flags[SWITCH_RTP_FLAG_TEXT]) {
