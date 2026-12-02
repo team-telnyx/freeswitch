@@ -17,6 +17,9 @@ typedef enum {
 
 #define SWITCH_RTP_ICE_SELECTED_PAIR_CHECK_HISTORY 4
 
+/* Datagrams one public RTP read may reject before it stops reading the socket. */
+#define SWITCH_RTP_PVT_MAX_REJECTED_PER_READ 256
+
 #define SWITCH_RTP_DTLS_IDENTITY_MAX_FINGERPRINTS 8
 #define SWITCH_RTP_DTLS_IDENTITY_ALGORITHM_LEN 32
 #define SWITCH_RTP_DTLS_IDENTITY_VALUE_LEN 192
@@ -305,6 +308,8 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_receive_once(switch_rtp_t *rtp_se
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_media_liveness(switch_rtp_t *rtp_session,
 	switch_time_t *last_media, uint32_t *missed_count);
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_srtp_recv_errors(switch_rtp_t *rtp_session, uint32_t *errors);
+/* Datagrams the admission checks rejected; wraps, only differences are meaningful. */
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_rejected_total(switch_rtp_t *rtp_session, uint32_t *rejected);
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_inject_dos_state(switch_rtp_t *rtp_session,
 	switch_rtp_pvt_inject_dos_category_t category, switch_rtp_pvt_inject_dos_state_t *state);
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_set_inject_dos_count(switch_rtp_t *rtp_session,

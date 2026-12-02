@@ -99,7 +99,9 @@
 #define RTP_MAGIC_NUMBER 42
 #define WARN_SRTP_ERRS 10
 #define MAX_SRTP_ERRS 100
-#define RTP_MAX_REJECTED_PACKETS_PER_READ 20
+/* Datagrams one public read may reject (sources, payload types) before it stops reading the
+ * socket; shared by every receive step of that read. */
+#define RTP_MAX_REJECTED_PACKETS_PER_READ SWITCH_RTP_PVT_MAX_REJECTED_PER_READ
 #define RTP_MOS_PACKET_LOSS_PENALTY 2.5
 #define RTP_MOS_JITTER_PENALTY 2.0
 #define RTP_PUBLISH_STATS_INTERVAL_MS 5000
@@ -490,6 +492,8 @@ typedef struct {
 	uint16_t packet_not_advertised_reject_thr;
 	/* Datagrams rejected by the admission checks; wraps, only differences are meaningful. */
 	uint32_t rejected;
+	/* Rejects the current public read may still consume from the socket; set when it starts. */
+	uint32_t read_rejects_left;
 	/* Set when a category counts a datagram; cleared once every category is idle again. */
 	uint8_t maintain;
 	/* Maintenance passes run; wraps, only differences are meaningful. */
@@ -8474,6 +8478,17 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_media_liveness(switch_rtp_t *
 	return SWITCH_STATUS_SUCCESS;
 }
 
+SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_rejected_total(switch_rtp_t *rtp_session, uint32_t *rejected)
+{
+	if (!rtp_session || !rejected) {
+		return SWITCH_STATUS_FALSE;
+	}
+
+	*rejected = rtp_session->inject_dos.rejected;
+
+	return SWITCH_STATUS_SUCCESS;
+}
+
 SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_get_srtp_recv_errors(switch_rtp_t *rtp_session, uint32_t *errors)
 {
 	if (!rtp_session || !errors) {
@@ -8722,6 +8737,7 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_pvt_receive_once(switch_rtp_t *rtp_se
 			}
 			got_any = SWITCH_TRUE;
 		}
+		rtp_session->inject_dos.read_rejects_left = RTP_MAX_REJECTED_PACKETS_PER_READ;
 		result->status = read_rtp_packet(rtp_session, &bytes, &flags, &pmap, SWITCH_STATUS_SUCCESS, SWITCH_FALSE, NULL);
 		result->bytes = bytes;
 		if (rtp_session->has_rtp) result->has_rtp = SWITCH_TRUE;
@@ -12571,6 +12587,14 @@ static switch_bool_t rtp_is_remote_address_advertised_host(switch_rtp_t *rtp_ses
 
 #define return_cng_frame() do_cng = 1; goto timer_check
 
+/* Charges one rejected datagram to the current public read; true while the read may still
+ * read the socket for another datagram. */
+static inline switch_bool_t rtp_read_reject_charge(switch_rtp_t *rtp_session)
+{
+	if (rtp_session->inject_dos.read_rejects_left) rtp_session->inject_dos.read_rejects_left--;
+	return rtp_session->inject_dos.read_rejects_left ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
 static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t *bytes, switch_frame_flag_t *flags,
 									   payload_map_t **pmapP, switch_status_t poll_status, switch_bool_t return_jb_packet,
 									   switch_bool_t *retry_rejected)
@@ -12584,7 +12608,10 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 	int tries = 0;
 	int block = 0;
 	int accelerate = 0;
-	int rejected_packets = 0;
+	int rejected_packets = 0; /* this call rejected a datagram */
+	int pass_rejected = 0;    /* this pass ended empty after rejecting datagrams */
+	int resume_wait = 0;
+	switch_time_t block_deadline = 0; /* end of the current blocking wait */
 
 	switch_assert(bytes);
 
@@ -12594,7 +12621,14 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 
  more:
 
-	tries++;
+	/* A blocking wait that a rejected datagram woke is not a retry: it goes on waiting until the
+	 * same deadline, so a flood can neither run the retries out (and reset the jitter buffer)
+	 * nor make the wait longer than an unflooded one. */
+	resume_wait = pass_rejected && block && block_deadline && switch_time_now() < block_deadline;
+	if (!resume_wait) {
+		tries++;
+	}
+	pass_rejected = 0;
 
 	if (tries > 20 && (!accelerate || tries > 100)) {
 		if (rtp_session->jb && !rtp_session->pause_jb && jb_valid(rtp_session)) {
@@ -12612,12 +12646,18 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 		int to = 20000;
 		int fdr = 0;
 
-		if (rtp_session->flags[SWITCH_RTP_FLAG_VIDEO]) {
-			to = 100000;
+		if (resume_wait) {
+			to = (int) (block_deadline - switch_time_now());
+			if (to < 0) to = 0;
 		} else {
-			if (rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] && rtp_session->timer.interval) {
-				to = rtp_session->timer.interval * 1000;
+			if (rtp_session->flags[SWITCH_RTP_FLAG_VIDEO]) {
+				to = 100000;
+			} else {
+				if (rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] && rtp_session->timer.interval) {
+					to = rtp_session->timer.interval * 1000;
+				}
 			}
+			block_deadline = switch_time_now() + to;
 		}
 
 		poll_status = switch_poll(rtp_session->read_pollfd, 1, &fdr, to);
@@ -12700,7 +12740,8 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 		switch_mutex_unlock(rtp_session->ice_mutex);
 	}
 
-	if (poll_status == SWITCH_STATUS_SUCCESS) {
+	/* Once the public read has used its reject budget it takes nothing more from the socket. */
+	if (poll_status == SWITCH_STATUS_SUCCESS && rtp_session->inject_dos.read_rejects_left) {
 		status = switch_socket_recvfrom(rtp_session->from_addr, rtp_session->sock_input, 0, (void *) &rtp_session->recv_msg, bytes);
 	} else {
 		*bytes = 0;
@@ -12920,11 +12961,13 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 									  ntohs(rtp_session->recv_msg.header.seq), ntohl(rtp_session->last_rtp_hdr.ts), rtp_session->last_rtp_hdr.pt);
 					*bytes = 0;
 					/* Bound rejection draining to packets already queued. */
-					if (++rejected_packets < RTP_MAX_REJECTED_PACKETS_PER_READ && rtp_session->read_pollfd) {
+					rejected_packets = 1;
+					if (rtp_read_reject_charge(rtp_session) && rtp_session->read_pollfd) {
 						rejected_poll_status = switch_poll(rtp_session->read_pollfd, 1, &fdr, 0);
 						if (rejected_poll_status == SWITCH_STATUS_SUCCESS) goto recv_again;
 						if (retry_rejected && rejected_poll_status == SWITCH_STATUS_TIMEOUT) *retry_rejected = SWITCH_TRUE;
 					}
+					pass_rejected = 1;
 				}
 			}
 
@@ -13029,13 +13072,15 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 	rtp_session->has_rtcp = 0;
 	rtp_session->has_dtls = 0;
 
-	if (++rejected_packets < RTP_MAX_REJECTED_PACKETS_PER_READ && rtp_session->read_pollfd) {
+	rejected_packets = 1;
+	if (rtp_read_reject_charge(rtp_session) && rtp_session->read_pollfd) {
 		int fdr = 0;
 		switch_status_t rejected_poll_status = switch_poll(rtp_session->read_pollfd, 1, &fdr, 0);
 
 		if (rejected_poll_status == SWITCH_STATUS_SUCCESS) goto recv_again;
 		if (retry_rejected && rejected_poll_status == SWITCH_STATUS_TIMEOUT) *retry_rejected = SWITCH_TRUE;
 	}
+	pass_rejected = 1;
 
  done_inject_dos_checks:
 
@@ -13580,14 +13625,17 @@ fork_end:
 
 	if (!*bytes || rtp_session->has_rtp) {
 
-		if (rtp_session->jb && !rtp_session->pause_jb && jb_valid(rtp_session)) {
+		/* A read that only fills the jitter buffer (return_jb_packet false) never takes a packet
+		 * out of it, also when it ends empty after rejected datagrams. */
+		if (return_jb_packet && rtp_session->jb && !rtp_session->pause_jb && jb_valid(rtp_session)) {
 			switch_status_t jstatus = switch_jb_get_packet(rtp_session->jb, (switch_rtp_packet_t *) &rtp_session->recv_msg, bytes);
 
 			status = jstatus;
 
 			switch(jstatus) {
 			case SWITCH_STATUS_MORE_DATA:
-				if (rtp_session->punts < 4) {
+				/* No blocking wait once the read's reject budget is used up. */
+				if (rtp_session->punts < 4 && rtp_session->inject_dos.read_rejects_left) {
 					block = 1;
 					goto more;
 				}
@@ -14546,6 +14594,7 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 	poll_sec = rtp_session->poll_timeout_s;
 
 	READ_INC(rtp_session);
+	rtp_session->inject_dos.read_rejects_left = RTP_MAX_REJECTED_PACKETS_PER_READ;
 
 	//io_flags = io_flags | SWITCH_IO_FLAG_NOBLOCK;
 	//rtp_session->flags[SWITCH_RTP_FLAG_AUTOADJ] = 1;
@@ -14566,6 +14615,13 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 
 		bytes = 0;
 
+		/* A read that has used its reject budget ends here instead of going round again
+		 * (DATAWAIT, a late timed read): it would only find the socket readable and take
+		 * nothing from it. The next read starts with a new budget. */
+		if (!rtp_session->inject_dos.read_rejects_left) {
+			return_cng_frame();
+		}
+
 		if (rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] &&
 			!(io_flags & SWITCH_IO_FLAG_BUNDLE_DRAIN) &&
 			!(io_flags & SWITCH_IO_FLAG_NOBLOCK) &&
@@ -14575,8 +14631,6 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 			rtp_session->read_pollfd) {
 
 			if (rtp_session->jb && !rtp_session->pause_jb && jb_valid(rtp_session)) {
-				uint32_t drain_rejected = rtp_session->inject_dos.rejected;
-
 				while (switch_rtp_ready(rtp_session) && switch_poll(rtp_session->read_pollfd, 1, &fdr, 0) == SWITCH_STATUS_SUCCESS) {
 					status = read_rtp_packet(rtp_session, &bytes, flags, pmapP, SWITCH_STATUS_SUCCESS, SWITCH_FALSE, NULL);
 
@@ -14602,9 +14656,10 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 						break;
 					}
 
-					/* After this read's own result is handled: a sender that keeps the socket
-					 * readable with rejected datagrams must not keep this drain going. */
-					if (rtp_session->inject_dos.rejected - drain_rejected >= RTP_MAX_REJECTED_PACKETS_PER_READ) {
+					/* After this read's own result is handled: once the public read has used its
+					 * reject budget, a sender that keeps the socket readable must not keep this
+					 * drain going. */
+					if (!rtp_session->inject_dos.read_rejects_left) {
 						break;
 					}
 				}

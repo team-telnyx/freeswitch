@@ -946,6 +946,27 @@ end:
 }
 
 
+/* Closes the session's socket if the reader has not finished within two seconds, so a read that
+ * never returns fails its test instead of hanging the suite. */
+typedef struct {
+	switch_rtp_t *rtp;
+	volatile int done;
+	volatile int fired;
+} read_watchdog_t;
+
+static void *SWITCH_THREAD_FUNC read_watchdog(switch_thread_t *thread, void *obj)
+{
+	read_watchdog_t *w = obj;
+	switch_time_t deadline = switch_time_now() + 2000000;
+
+	while (!w->done && switch_time_now() < deadline) switch_yield(5000);
+	if (!w->done) {
+		w->fired = 1;
+		switch_rtp_kill_socket(w->rtp);
+	}
+	return NULL;
+}
+
 static void show_event(switch_event_t *event) {
 	char *str;
 	/*print the event*/
@@ -2417,15 +2438,16 @@ FST_TEARDOWN_END()
 	FST_TEST_BEGIN(test_foreign_source_rejects_share_the_read_budget)
 	{
 		/* Datagrams from a foreign source on an established, non-adjusting session are consumed
-		 * by the same bounded reject-and-reread loop as unnegotiated payload types: up to 19
-		 * rejects are skipped inside one read, the 20th ends the read as an empty one, and the
-		 * valid packet queued behind them is still delivered in order with its payload.
+		 * by the same bounded reject-and-reread loop as unnegotiated payload types: up to one
+		 * less than the read's reject budget are skipped inside one read, the last one ends the
+		 * read as an empty one, and the valid packet queued behind them is still delivered in
+		 * order with its payload.
 		 * Modes: 0 timerless NOBLOCK, 1 timed NOBLOCK, 2 timerless blocking, 3 timed blocking,
 		 * 4 timed blocking with a jitter buffer (the pre-read drain loop). */
 		const uint8_t dtls_record[] = { 22, 0xfe, 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x7f };
 		const uint8_t stun_like[] = { 0x00, 0x01, 0x00, 0x00, 0x21, 0x12, 0xa4, 0x42 };
 		const uint8_t unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
-		const int counts[] = { 19, 20, 21 };
+		const int counts[] = { SWITCH_RTP_PVT_MAX_REJECTED_PER_READ - 1, SWITCH_RTP_PVT_MAX_REJECTED_PER_READ, SWITCH_RTP_PVT_MAX_REJECTED_PER_READ + 1 };
 		uint8_t packet[172];
 		switch_frame_t frame = {0};
 		switch_port_t foreign_port;
@@ -2491,14 +2513,14 @@ FST_TEARDOWN_END()
 				fst_requires(media_ready());
 
 				if (noblock) {
-					if (count >= 20) {
+					if (count >= SWITCH_RTP_PVT_MAX_REJECTED_PER_READ) {
 						/* The budget ends this read empty; the valid packet stays queued. */
 						fst_check(media_read(&frame, io) == SWITCH_STATUS_BREAK);
 						fst_requires(media_ready());
 					}
 					fst_requires(media_read(&frame, io) == SWITCH_STATUS_SUCCESS);
 				} else {
-					if (count >= 20 && mode != 4) {
+					if (count >= SWITCH_RTP_PVT_MAX_REJECTED_PER_READ && mode != 4) {
 						/* Without a jitter buffer the budget-ended read fills this packet's slot
 						 * with comfort noise, and the packet itself is then discarded as already
 						 * sent: the bounded work per read costs one frame. The stream carries on
@@ -2520,6 +2542,178 @@ FST_TEARDOWN_END()
 				fst_check(memcmp(frame.data, packet + 12, 160) == 0);
 			}
 
+			media_cleanup();
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_jb_fill_read_ending_in_rejects_keeps_the_next_frame)
+	{
+		/* The jitter-buffer drain before a timed read only fills the buffer. When its last read
+		 * ends empty after rejected datagrams, the buffered frame must stay for the timed read:
+		 * every remote packet comes out once, in order, with a few foreign datagrams queued behind
+		 * each one. */
+		const uint8_t unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+		uint16_t next = 0, seq;
+		int i, j, delivered = 0, gaps = 0;
+
+		fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+			NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+		fst_requires(media_open(1));
+		switch_rtp_set_max_missed_packets(media_rtp, 100000);
+		fst_requires(switch_rtp_activate_jitter_buffer(media_rtp, 1, 10, 160, 8000) == SWITCH_STATUS_SUCCESS);
+		media_foreign_fd = make_udp_sink(&foreign_port);
+		fst_requires(media_foreign_fd >= 0);
+
+		for (i = 0, seq = 1; i < 60; i++) {
+			media_fork_packet(packet, seq++);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+			for (j = 0; j < 3; j++) fst_requires(send_udp_packet(media_foreign_fd, media_port, unknown, sizeof(unknown)));
+			fst_requires(media_read(&frame, SWITCH_IO_FLAG_NONE) == SWITCH_STATUS_SUCCESS);
+			if (switch_test_flag(&frame, SFF_CNG) || switch_test_flag(&frame, SFF_PLC) || frame.datalen != 160) continue;
+			if (next && frame.seq != next) gaps++;
+			next = (uint16_t)(frame.seq + 1);
+			delivered++;
+		}
+		/* The jitter buffer holds a frame or two back; everything else comes out. */
+		fst_check(delivered >= 55);
+		fst_check_int_equals(gaps, 0);
+		media_cleanup();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_exhausted_reject_budget_ends_the_read)
+	{
+		/* One public read rejects at most a budget's worth of datagrams in all its receive steps
+		 * together (the jitter-buffer drain and the main read), then reads nothing more from
+		 * the socket and does not wait: the rest stays queued, and the next reads take it. Timed, with and without a jitter buffer; the jitter
+		 * buffer is underfilled, so its read would otherwise wait for data. */
+		const int queued = SWITCH_RTP_PVT_MAX_REJECTED_PER_READ + 44;
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+		uint32_t before, after;
+		switch_time_t started;
+		int jb, i, reads, got;
+
+		for (jb = 0; jb < 2; jb++) {
+			fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+				NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+			fst_requires(media_open(1));
+			switch_rtp_set_max_missed_packets(media_rtp, 100000);
+			if (jb) {
+				fst_requires(switch_rtp_activate_jitter_buffer(media_rtp, 3, 10, 160, 8000) == SWITCH_STATUS_SUCCESS);
+			}
+			media_foreign_fd = make_udp_sink(&foreign_port);
+			fst_requires(media_foreign_fd >= 0);
+			/* One valid packet first, read: the jitter buffer now holds less than it needs. */
+			media_fork_packet(packet, 1);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+			fst_requires(media_ready());
+			media_read(&frame, SWITCH_IO_FLAG_NONE);
+
+			media_fork_packet(packet, 40000);
+			for (i = 0; i < queued; i++) fst_requires(send_udp_packet(media_foreign_fd, media_port, packet, sizeof(packet)));
+			media_fork_packet(packet, 2);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+			fst_requires(media_ready());
+
+			fst_requires(switch_rtp_pvt_get_rejected_total(media_rtp, &before) == SWITCH_STATUS_SUCCESS);
+			started = switch_time_now();
+			media_read(&frame, SWITCH_IO_FLAG_NONE);
+			fst_requires(switch_rtp_pvt_get_rejected_total(media_rtp, &after) == SWITCH_STATUS_SUCCESS);
+			fst_check_int_equals(after - before, SWITCH_RTP_PVT_MAX_REJECTED_PER_READ);
+			/* No wait after the budget: one timer interval and some slack, not a retry series. */
+			fst_check(switch_time_now() - started < 100000);
+			fst_check(!(frame.seq == 2 && frame.datalen == 160 && !switch_test_flag(&frame, SFF_CNG)));
+
+			/* The next reads take the rest, the valid packet included: by then its slot has been
+			 * played out, so it may be dropped as late, but nothing stays in the socket. */
+			for (reads = 0, got = 1; reads < 5 && got; reads++) {
+				int ready = 0;
+
+				media_read(&frame, SWITCH_IO_FLAG_NONE);
+				got = switch_poll(media_poll, 1, &ready, 0) == SWITCH_STATUS_SUCCESS;
+			}
+			fst_check(!got);
+			fst_requires(switch_rtp_pvt_get_rejected_total(media_rtp, &after) == SWITCH_STATUS_SUCCESS);
+			fst_check_int_equals(after - before, queued);
+			media_cleanup();
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_exhausted_reject_budget_ends_a_datawait_read)
+	{
+		/* Calls wait for data (DATAWAIT): a read that came back empty goes round again. Once
+		 * the read has used its reject budget it must return instead, and not keep finding
+		 * the socket readable while it takes nothing from it. Timerless, timed, and timed with
+		 * a jitter buffer; the next reads take what is left. */
+		const int queued = SWITCH_RTP_PVT_MAX_REJECTED_PER_READ + 44;
+		uint8_t packet[172];
+		switch_frame_t frame = {0};
+		switch_port_t foreign_port;
+		switch_call_cause_t cause;
+		switch_thread_t *thread;
+		switch_threadattr_t *attr;
+		switch_status_t status;
+		read_watchdog_t w;
+		uint32_t before, after;
+		switch_time_t started;
+		int mode, i, reads, ready;
+
+		for (mode = 0; mode < 3; mode++) {
+			fst_requires(switch_ivr_originate(NULL, &media_session, &cause, "null/+15553334444", 2,
+				NULL, NULL, NULL, NULL, NULL, SOF_NONE, NULL, NULL) == SWITCH_STATUS_SUCCESS);
+			fst_requires(media_open(mode > 0));
+			switch_rtp_set_max_missed_packets(media_rtp, 100000);
+			switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_DATAWAIT);
+			if (mode == 2) {
+				fst_requires(switch_rtp_activate_jitter_buffer(media_rtp, 3, 10, 160, 8000) == SWITCH_STATUS_SUCCESS);
+			}
+			media_foreign_fd = make_udp_sink(&foreign_port);
+			fst_requires(media_foreign_fd >= 0);
+			media_fork_packet(packet, 1);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+			fst_requires(media_ready());
+			media_read(&frame, SWITCH_IO_FLAG_NONE);
+
+			media_fork_packet(packet, 40000);
+			for (i = 0; i < queued; i++) fst_requires(send_udp_packet(media_foreign_fd, media_port, packet, sizeof(packet)));
+			media_fork_packet(packet, 2);
+			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
+			fst_requires(media_ready());
+
+			memset(&w, 0, sizeof(w));
+			w.rtp = media_rtp;
+			switch_threadattr_create(&attr, media_pool);
+			switch_thread_create(&thread, attr, read_watchdog, &w, media_pool);
+			fst_requires(switch_rtp_pvt_get_rejected_total(media_rtp, &before) == SWITCH_STATUS_SUCCESS);
+			started = switch_time_now();
+			media_read(&frame, SWITCH_IO_FLAG_NONE);
+			fst_check(!w.fired);
+			fst_check(switch_time_now() - started < 100000);
+			fst_requires(switch_rtp_pvt_get_rejected_total(media_rtp, &after) == SWITCH_STATUS_SUCCESS);
+			fst_check_int_equals(after - before, SWITCH_RTP_PVT_MAX_REJECTED_PER_READ);
+
+			/* Take the rest without blocking: a DATAWAIT read on an empty socket waits for data. */
+			for (reads = 0, ready = 1; !w.fired && reads < 5 && ready; reads++) {
+				int fdr = 0;
+
+				media_read(&frame, SWITCH_IO_FLAG_NOBLOCK);
+				ready = switch_poll(media_poll, 1, &fdr, 0) == SWITCH_STATUS_SUCCESS;
+			}
+			w.done = 1;
+			switch_thread_join(&status, thread);
+			fst_check(!w.fired);
+			fst_check(!ready);
+			fst_requires(switch_rtp_pvt_get_rejected_total(media_rtp, &after) == SWITCH_STATUS_SUCCESS);
+			fst_check_int_equals(after - before, queued);
 			media_cleanup();
 		}
 	}
@@ -2671,7 +2865,7 @@ FST_TEARDOWN_END()
 	{
 		/* A flush drains the socket without source admission. Foreign datagrams it drains must
 		 * not refresh the media timer: send more than one read's reject budget, so the read
-		 * rejects 20 and the flush drains the rest. */
+		 * rejects a budget's worth and the flush drains the rest. */
 		const uint8_t unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
 		uint8_t packet[172];
 		switch_frame_t frame = {0};
@@ -2693,7 +2887,7 @@ FST_TEARDOWN_END()
 		fst_requires(switch_micro_time_now() > before);
 
 		media_fork_packet(packet, 1);
-		for (i = 0; i < 30; i++) {
+		for (i = 0; i < SWITCH_RTP_PVT_MAX_REJECTED_PER_READ + 10; i++) {
 			fst_requires(send_udp_packet(media_foreign_fd, media_port, i & 1 ? unknown : packet,
 				i & 1 ? sizeof(unknown) : sizeof(packet)));
 		}
@@ -3784,7 +3978,8 @@ FST_TEARDOWN_END()
 	{
 		/* The jitter-buffer drain stops after one read's worth of rejects, but only after the
 		 * packet the last read returned is handled: a receiver report queued right behind the
-		 * 20th reject must still be processed, not dropped by the main read that follows. */
+		 * last reject of the budget must still be processed, not dropped by the main read that
+		 * follows. */
 		const uint8_t unknown[] = { 0x7f, 0, 0, 0, 0, 0, 0, 0 };
 		uint8_t packet[172];
 		uint8_t rr[32] = { 0x81, 201, 0, 7, 0x12, 0x34, 0x56, 0x78 };
@@ -3806,7 +4001,7 @@ FST_TEARDOWN_END()
 		report_ssrc = htonl(switch_rtp_get_ssrc(media_rtp));
 		memcpy(rr + 8, &report_ssrc, sizeof(report_ssrc));
 
-		for (i = 0; i < 19; i++) fst_requires(send_udp_packet(media_foreign_fd, media_port, unknown, sizeof(unknown)));
+		for (i = 0; i < SWITCH_RTP_PVT_MAX_REJECTED_PER_READ - 1; i++) fst_requires(send_udp_packet(media_foreign_fd, media_port, unknown, sizeof(unknown)));
 		media_fork_packet(packet, 1);
 		fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
 		fst_requires(send_udp_packet(media_foreign_fd, media_port, unknown, sizeof(unknown)));
@@ -3840,7 +4035,7 @@ FST_TEARDOWN_END()
 			fst_requires(media_ready());
 			fst_check(media_read(&frame, SWITCH_IO_FLAG_NOBLOCK) == SWITCH_STATUS_BREAK);
 			/* Exhaust the discard budget, then read the remaining audio. */
-			for (i = 0; i < 24; i++) fst_requires(send_udp_packet(media_fd, media_port, packet, 12));
+			for (i = 0; i < SWITCH_RTP_PVT_MAX_REJECTED_PER_READ + 4; i++) fst_requires(send_udp_packet(media_fd, media_port, packet, 12));
 			media_fork_packet(packet, 1);
 			fst_requires(send_udp_packet(media_fd, media_port, packet, sizeof(packet)));
 			fst_requires(media_ready());
