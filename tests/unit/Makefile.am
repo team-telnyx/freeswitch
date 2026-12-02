@@ -66,3 +66,6 @@ endif
 TESTS = $(noinst_PROGRAMS)
 
 bin_PROGRAMS = $(examples)
+
+# Receive path: media from sources other than the remote, end to end over UDP and SRTP.
+noinst_PROGRAMS += switch_rtp_receive_sources
