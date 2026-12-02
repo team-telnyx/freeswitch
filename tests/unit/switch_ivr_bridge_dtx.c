@@ -527,7 +527,7 @@ FST_SUITE_BEGIN(switch_ivr_bridge_dtx)
 	}
 	FST_TEST_END()
 
-	/* a bug on leg B makes leg A's read fill the empty slots itself: with the comfort noise, not digital silence */
+	/* a bug on leg B: the bridge fills the empty slots with the comfort noise, not digital silence */
 	FST_TEST_BEGIN(test_native_dtx_transcoded_with_bug_on_leg_b_fills_comfort_noise_not_silence)
 	{
 		uint32_t read_from_a, written_to_b, audible, silent;
@@ -581,6 +581,33 @@ FST_SUITE_BEGIN(switch_ivr_bridge_dtx)
 		fst_requires(read_from_a >= DTX_PERIOD * 2);
 		fst_check(written_to_b > 0);
 		fst_xcheck(written_to_b * DTX_PERIOD <= read_from_a * 2, "only the frames received reach leg B as audio");
+	}
+	FST_TEST_END()
+
+	/* same codec on both legs, a bug on leg B that replaces the audio: B re-encodes, so the pair is not passed
+	 * through, and the empty slots are filled with the comfort noise */
+	FST_TEST_BEGIN(test_native_dtx_same_codec_with_write_replace_bug_fills_comfort_noise)
+	{
+		uint32_t read_from_a, written_to_b;
+
+		fst_requires(measure_bridge_cng("null_codec=AMR-WB,rate=16000,null_dtx_payload=" AMRWB_SID_BE, "null_codec=AMR-WB,rate=16000", DTX_PERIOD,
+										0, SMBF_WRITE_REPLACE, SWITCH_FALSE, &read_from_a, &written_to_b));
+		fst_requires(read_from_a >= DTX_PERIOD * 2);
+		fst_xcheck(switch_atomic_read(&write_replace_calls) > 0, "the write-replace bug on leg B runs");
+		fst_xcheck(written_to_b * 4 >= read_from_a * 3, "comfort noise keeps leg B continuous");
+	}
+	FST_TEST_END()
+
+	/* bridge_accept_cng and a recording on leg B: leg A's read still fills the empty slots for B's bugs, as before */
+	FST_TEST_BEGIN(test_native_dtx_with_bridge_accept_cng_and_recording_on_leg_b_keeps_read_fill)
+	{
+		uint32_t read_from_a, written_to_b;
+
+		fst_requires(measure_bridge_cng("null_codec=AMR-WB,rate=16000,bridge_accept_cng=true,null_dtx_payload=" AMRWB_SID_BE,
+										"null_codec=PCMU,rate=8000", DTX_PERIOD, 0, RECORD_BUG_FLAGS, SWITCH_FALSE, &read_from_a, &written_to_b));
+		fst_requires(read_from_a >= DTX_PERIOD * 2);
+		fst_xcheck(switch_atomic_read(&record_calls) > 0, "the recording on leg B runs");
+		fst_xcheck(written_to_b * 4 >= read_from_a * 3, "leg B's write path gets a frame every slot");
 	}
 	FST_TEST_END()
 
