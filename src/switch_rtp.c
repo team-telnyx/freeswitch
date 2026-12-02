@@ -12427,9 +12427,21 @@ static switch_bool_t switch_rtp_parse_config_uint(const char *str, uint32_t max,
 	return SWITCH_TRUE;
 }
 
-/* Reads the learning-window settings, once, before the session is published. An unset or zero
- * value leaves its feature off. A value that is not valid leaves it off with a warning. An enabled
- * threshold without its source table rejects every untracked source and says so. */
+/* Reads the learning-window settings, once, before the session is published; changing the
+ * channel variables later has no effect on the session. Both apply to RTP learning on calls
+ * without ICE while the auto-adjust window is open:
+ *
+ * rtp_auto_adjustment_wait_for_advertised_ms: whole milliseconds, 0..4294967. A source other than
+ * the SDP (advertised) address may still move the media, but the window then stays open until
+ * the advertised address sends (the media moves back and the window closes) or this long has
+ * passed since the latest move.
+ *
+ * rtp_packet_not_advertised_reject_threshold: 0, or 5..65535 packets per packet time. A source IP
+ * other than the advertised one that reaches this rate is dropped instead of counted toward
+ * learning; so is a source the bounded source table cannot track. Needs a packet time.
+ *
+ * Unset or 0 leaves a feature off. A value that is not valid leaves it off with a warning. An
+ * enabled threshold without its source table rejects every untracked source and says so. */
 static void switch_rtp_inject_auto_adj_configure(switch_rtp_t *rtp_session, switch_channel_t *channel, switch_bool_t table_fails)
 {
 	switch_rtp_inject_dos_packet_t *packet = &rtp_session->inject_dos.rtp;
