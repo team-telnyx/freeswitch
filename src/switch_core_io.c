@@ -487,8 +487,10 @@ cnt_with_cng:
 				}
 				/* far end in DTX: the CNG stays for the bridge, which fills it from the decoder that decodes the far end's
 				 * frames on the partner's write path (this read codec). Filled here, the slot would be encoded with it and
-				 * decoded by it once more on that path, which ends the decoder's DTX */
-				if (other_session_bugs && switch_core_native_dtx_active(session, session->real_read_codec ? session->real_read_codec : session->read_codec)) {
+				 * decoded by it once more on that path, which ends the decoder's DTX. Not with bridge_accept_cng: the
+				 * bridge passes the CNG on then, and the partner's bugs still need a frame per slot */
+				if (other_session_bugs && !switch_channel_var_true(switch_core_session_get_channel(session), "bridge_accept_cng") &&
+					switch_core_native_dtx_active(session, session->real_read_codec ? session->real_read_codec : session->read_codec)) {
 					other_session_bugs = 0;
 				}
 				switch_core_session_rwunlock(other_session);
@@ -555,16 +557,10 @@ cnt_with_cng:
 			}
 
 			if (is_cng) {
-				uint32_t dtx_len = session->raw_read_frame.datalen, dtx_rate = 0;
-
 				if (session->plc) {
 					switch_plc_fillin(session->plc, session->raw_read_frame.data, read_frame->codec->implementation->decoded_bytes_per_packet / 2);
 					is_cng = 0;
 					flag &= ~SFF_CNG;
-				} else if (do_bugs && switch_core_codec_ready(&session->bug_codec) &&
-						   switch_core_native_dtx_decode(session, &session->bug_codec, session->raw_read_frame.data, &dtx_len, &dtx_rate) == SWITCH_STATUS_SUCCESS) {
-					/* far end in DTX, media bugs on this leg: the comfort noise of its last SID, from the bugs' copy of the
-					 * read codec, which decodes the far end's frames here */
 				} else {
 					memset(session->raw_read_frame.data, 255, read_frame->codec->implementation->decoded_bytes_per_packet);
 				}

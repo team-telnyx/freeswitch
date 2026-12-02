@@ -1951,9 +1951,10 @@ SWITCH_DECLARE(switch_bool_t) switch_core_session_native_dtx_hold(switch_core_se
   \brief Comfort noise for an empty read from session_a while the far end is in DTX, decoded by session_a's read codec
          (SWITCH_CODEC_FLAG_NATIVE_DTX) from the last silence descriptor, for session_b
   \param frame its data and buflen are the buffer: datalen, samples, channels and rate are set (linear, at the read rate)
-  \return SWITCH_STATUS_SUCCESS with the comfort noise in frame. Not when session_b uses the same codec (it forwards or
-          relays the silence descriptors), when the far end sent nothing for SWITCH_NATIVE_DTX_HOLDOFF_MS, or when the
-          decoder is not in DTX (no silence descriptor since the last speech frame)
+  \return SWITCH_STATUS_SUCCESS with the comfort noise in frame. Not when the pair is passed through
+          (switch_core_session_native_dtx_hold: session_b forwards the silence descriptors), when the far end sent nothing
+          for SWITCH_NATIVE_DTX_HOLDOFF_MS, or when the decoder is not in DTX (no silence descriptor since the last speech
+          frame)
 */
 SWITCH_DECLARE(switch_status_t) switch_core_session_native_dtx_fill(switch_core_session_t *session_a, switch_core_session_t *session_b,
 																	switch_frame_t *frame);

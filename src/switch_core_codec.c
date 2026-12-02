@@ -415,8 +415,8 @@ SWITCH_DECLARE(switch_bool_t) switch_core_session_native_dtx_hold(switch_core_se
 }
 
 /* The decoder is asked for the empty slot (SFF_CNG, no payload): the codec contract of SWITCH_CODEC_FLAG_NATIVE_DTX.
- * codec must be the one that decoded the far end's frames (the media bugs' copy when it did), it holds the last SID. */
-switch_status_t switch_core_native_dtx_decode(switch_core_session_t *session, switch_codec_t *codec, void *data, uint32_t *len, uint32_t *rate)
+ * codec must be the one that decoded the far end's frames, it holds the last SID. */
+static switch_status_t native_dtx_decode(switch_core_session_t *session, switch_codec_t *codec, void *data, uint32_t *len, uint32_t *rate)
 {
 	switch_time_t last = session->native_dtx_last_frame;
 	uint8_t none[1] = { 0 };
@@ -456,19 +456,18 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_native_dtx_fill(switch_core_
 																	switch_frame_t *frame)
 {
 	switch_codec_t *codec;
-	switch_codec_implementation_t read_impl = { 0 }, write_impl = { 0 };
 	uint32_t len = frame->buflen, rate = 0;
 	switch_status_t status;
 
-	if (switch_core_session_get_real_read_impl(session_a, &read_impl) != SWITCH_STATUS_SUCCESS ||
-		switch_core_session_get_write_impl(session_b, &write_impl) != SWITCH_STATUS_SUCCESS ||
-		!read_impl.iananame || !write_impl.iananame || !strcasecmp(read_impl.iananame, write_impl.iananame)) {
+	/* a pair passed through forwards the far end's silence descriptors. A pair in the same codec that is not (a bug
+	 * replaces the audio, B re-encodes) is filled like a transcoded one: the encoder sends no silence descriptors */
+	if (switch_core_session_native_dtx_hold(session_a, session_b)) {
 		return SWITCH_STATUS_FALSE;
 	}
 
 	switch_core_session_lock_codec_read(session_a);
 	codec = session_a->real_read_codec ? session_a->real_read_codec : session_a->read_codec;
-	if ((status = switch_core_native_dtx_decode(session_a, codec, frame->data, &len, &rate)) == SWITCH_STATUS_SUCCESS) {
+	if ((status = native_dtx_decode(session_a, codec, frame->data, &len, &rate)) == SWITCH_STATUS_SUCCESS) {
 		frame->datalen = len;
 		frame->channels = codec->implementation->number_of_channels;
 		frame->samples = len / sizeof(int16_t) / frame->channels;
