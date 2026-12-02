@@ -533,7 +533,6 @@ struct switch_rtp {
 	uint32_t raw_ts_anchor;		/* last forwarded audio ts sent */
 	switch_time_t raw_ts_anchor_time;
 	uint32_t last_read_ts;
-	uint32_t prev_read_ts;
 	uint32_t last_cng_ts;
 	uint32_t last_write_samplecount;
 	uint32_t delay_samples;
@@ -12419,7 +12418,6 @@ fork_end:
 	}
 
 	if (ts) {
-		rtp_session->prev_read_ts = rtp_session->last_read_ts;
 		rtp_session->last_read_ts = ts;
 	}
 
@@ -13920,8 +13918,10 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 		 * No flush on an audio marker bit. Packets queued behind a marked
 		 * packet belong to the talkspurt it starts, so flushing them dropped
 		 * the start of every talkspurt from senders that send frames in
-		 * bursts. A backlog is still caught up by autoflush (on by default
-		 * during a bridge) and the jitter buffer.
+		 * bursts. A backlog is caught up by autoflush (on by default during
+		 * a bridge) or the jitter buffer. A timed session with neither (not
+		 * bridged, no jitter buffer) works it off when the sender pauses,
+		 * e.g. in the far end's silence.
 		 */
 
 		if (rtp_session->last_rtp_hdr.pt == rtp_session->cng_pt || rtp_session->last_rtp_hdr.pt == 13) {
