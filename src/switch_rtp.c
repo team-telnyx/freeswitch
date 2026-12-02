@@ -12172,13 +12172,6 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 	}
 
 
-	/*
-	 * A frame that arrives after the timed read of its slot returned CNG is
-	 * still delivered, one read late: dropping it lost speech whenever a
-	 * sender was a timer tick late (e.g. one that sends frames in pairs). The
-	 * delay goes with the next silence, or with autoflush on a backlog.
-	 */
-
 	if (rtp_session->fork.fork_rx.active) {
 
 		switch_fork_state_t *fork = &rtp_session->fork;
