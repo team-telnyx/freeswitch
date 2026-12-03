@@ -218,6 +218,7 @@ SWITCH_DECLARE(void) switch_rtp_pvt_set_lock_test_hooks(switch_rtp_t *rtp_sessio
 SWITCH_DECLARE(void) switch_rtp_pvt_set_dtls_restart_prepare_test_hook(switch_rtp_t *rtp_session,
 	switch_rtp_pvt_lock_test_hook_t hook, void *data);
 SWITCH_DECLARE(void) switch_rtp_pvt_run_dtls_restart_prepare_test_hook(switch_rtp_t *rtp_session);
+SWITCH_DECLARE(void) switch_rtp_pvt_set_first_stun_test(switch_rtp_t *rtp_session, switch_time_t first_stun);
 SWITCH_DECLARE(void) switch_rtp_pvt_set_dtls_restart_transport_test_hook(switch_rtp_t *rtp_session,
 	switch_rtp_pvt_lock_test_hook_t hook, void *data);
 SWITCH_DECLARE(void) switch_rtp_pvt_set_dtls_restart_transport_test_failure(switch_rtp_t *rtp_session,

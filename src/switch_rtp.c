@@ -2631,6 +2631,13 @@ SWITCH_DECLARE(void) switch_rtp_pvt_run_dtls_restart_prepare_test_hook(switch_rt
 	}
 }
 
+SWITCH_DECLARE(void) switch_rtp_pvt_set_first_stun_test(switch_rtp_t *rtp_session, switch_time_t first_stun)
+{
+	if (rtp_session) {
+		rtp_session->first_stun = first_stun;
+	}
+}
+
 SWITCH_DECLARE(void) switch_rtp_pvt_set_dtls_restart_transport_test_hook(switch_rtp_t *rtp_session,
 	switch_rtp_pvt_lock_test_hook_t hook, void *data)
 {
@@ -4511,6 +4518,18 @@ static void handle_ice_at(switch_rtp_t *rtp_session, switch_rtp_ice_t *ice, void
 									"ICE preserving recovery DTLS restart tuple, ignoring missed-candidate fallback from %s:%d\n",
 									from_host, from_port);
 								continue;
+							}
+							if (j == IPR_RTP && ice_should_preserve_active_dtls_tuple(rtp_session, icep[j], rtp_session->dtls, SWITCH_FALSE)) {
+								char cur_buf[80] = "";
+								const char *cur_host = switch_get_addr(cur_buf, sizeof(cur_buf), icep[j]->addr);
+
+								if (!ice_candidate_matches_addr(&icep[j]->ice_params->cands[i][icep[j]->proto], cur_host,
+									switch_sockaddr_get_port(icep[j]->addr))) {
+									switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG5,
+										"ICE preserving active DTLS tuple during handshake, ignoring missed-candidate fallback from %s:%d\n",
+										from_host, from_port);
+									continue;
+								}
 							}
 
 							if (j == IPR_RTP) {
