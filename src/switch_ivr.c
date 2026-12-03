@@ -2277,6 +2277,7 @@ SWITCH_DECLARE(switch_status_t) switch_ivr_session_transfer(switch_core_session_
 
 	/* a deferred blind transfer confirmation waits for the next bridge, not for the peer left behind */
 	switch_channel_set_variable(channel, "blind_transfer_deferred_peer", NULL);
+	switch_channel_set_variable(channel, "blind_transfer_deferred_uuid", NULL);
 
 	switch_channel_execute_on(channel, "execute_on_blind_transfer");
 
@@ -4573,6 +4574,7 @@ SWITCH_DECLARE(switch_status_t) switch_ivr_blind_transfer_ack(switch_core_sessio
 		if (!zstr(uuid) && (other_session = switch_core_session_locate(uuid))) {
 			if (switch_channel_test_and_clear_flag(channel, CF_CONFIRM_BLIND_TRANSFER)) {
 				switch_core_session_message_t msg = { 0 };
+				switch_channel_set_variable(channel, "blind_transfer_deferred_peer", NULL);
 				msg.message_id = SWITCH_MESSAGE_INDICATE_BLIND_TRANSFER_RESPONSE;
 				msg.from = __FILE__;
 				msg.numeric_arg = success;
@@ -4583,6 +4585,7 @@ SWITCH_DECLARE(switch_status_t) switch_ivr_blind_transfer_ack(switch_core_sessio
 		} else {
 			/* REFER sender is gone: clear the flag so no later producer can fire */
 			switch_channel_clear_flag(channel, CF_CONFIRM_BLIND_TRANSFER);
+			switch_channel_set_variable(channel, "blind_transfer_deferred_peer", NULL);
 		}
 	}
 
