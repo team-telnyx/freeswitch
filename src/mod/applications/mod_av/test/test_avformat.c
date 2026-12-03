@@ -32,6 +32,131 @@
 
 #define SAMPLES 160
 
+/* Accept the RTMP greeting but send no reply.  Both the listener and accepted
+ * socket are nonblocking; all readiness waits share a bounded setup deadline.
+ * The peer releases a stalled open after three seconds even when mod_av's
+ * deadline is disabled.  No external routing behavior is involved. */
+typedef struct {
+	switch_memory_pool_t *pool;
+	switch_socket_t *listener;
+	switch_atomic_t stop;
+	switch_bool_t greeting_received;
+	switch_time_t released_at;
+} stalled_rtmp_peer_t;
+
+typedef struct {
+	switch_status_t status;
+	switch_time_t elapsed_ms;
+	switch_time_t finished_at;
+	switch_time_t released_at;
+	switch_bool_t greeting_received;
+} stalled_open_result_t;
+
+static switch_bool_t stalled_peer_readable(stalled_rtmp_peer_t *peer, switch_socket_t *sock, switch_time_t deadline)
+{
+	switch_pollfd_t pollfd = { 0 };
+	int32_t count;
+	switch_status_t status;
+
+	pollfd.desc_type = SWITCH_POLL_SOCKET;
+	pollfd.desc.s = sock;
+	pollfd.reqevents = SWITCH_POLLIN;
+	while (!switch_atomic_read(&peer->stop) && switch_mono_micro_time_now() < deadline) {
+		status = switch_poll(&pollfd, 1, &count, 100000);
+		if (status == SWITCH_STATUS_SUCCESS) return SWITCH_TRUE;
+		if (status != SWITCH_STATUS_TIMEOUT) return SWITCH_FALSE;
+	}
+	return SWITCH_FALSE;
+}
+
+static void *SWITCH_THREAD_FUNC stalled_rtmp_peer_run(switch_thread_t *thread, void *arg)
+{
+	stalled_rtmp_peer_t *peer = arg;
+	switch_socket_t *client = NULL;
+	switch_time_t deadline = switch_mono_micro_time_now() + 5000000;
+	unsigned char greeting[1537]; /* RTMP C0 + C1 */
+	switch_size_t received = 0, len;
+
+	(void) thread;
+	if (!stalled_peer_readable(peer, peer->listener, deadline) ||
+		switch_socket_accept(&client, peer->listener, peer->pool) != SWITCH_STATUS_SUCCESS) goto done;
+	if (switch_socket_timeout_set(client, 0) != SWITCH_STATUS_SUCCESS) goto done;
+
+	while (received < sizeof(greeting)) {
+		if (!stalled_peer_readable(peer, client, deadline)) goto done;
+		len = sizeof(greeting) - received;
+		if (switch_socket_recv(client, (char *) greeting + received, &len) != SWITCH_STATUS_SUCCESS || !len) goto done;
+		received += len;
+	}
+	if (greeting[0] != 3) goto done;
+	peer->greeting_received = SWITCH_TRUE;
+	deadline = switch_mono_micro_time_now() + 3000000;
+	while (!switch_atomic_read(&peer->stop)) {
+		if (switch_mono_micro_time_now() >= deadline) {
+			peer->released_at = switch_mono_micro_time_now();
+			break;
+		}
+		switch_yield(10000);
+	}
+
+done:
+	if (client) switch_socket_close(client);
+	/* Do not leave a listening backlog behind if setup times out before accept:
+	 * an unbounded client could otherwise connect after this worker exits. */
+	switch_socket_close(peer->listener);
+	peer->listener = NULL;
+	return NULL;
+}
+
+/* Own every resource here, with no test assertions until after cleanup.  The
+ * worker never waits on the caller: stop is checked at most 100ms apart, and
+ * even without stop its setup/stall deadlines bound the work before join. */
+static switch_bool_t open_stalled_rtmp(const char *options, switch_memory_pool_t *file_pool, stalled_open_result_t *result)
+{
+	stalled_rtmp_peer_t peer = { 0 };
+	switch_thread_t *thread = NULL;
+	switch_threadattr_t *attr;
+	switch_sockaddr_t *addr;
+	switch_file_handle_t fh = { 0 };
+	switch_status_t thread_status;
+	switch_bool_t started = SWITCH_FALSE;
+	switch_time_t start;
+	char url[256];
+
+	memset(result, 0, sizeof(*result));
+	if (switch_core_new_memory_pool(&peer.pool) != SWITCH_STATUS_SUCCESS) return SWITCH_FALSE;
+	if (switch_sockaddr_info_get(&addr, "127.0.0.1", SWITCH_INET, 0, 0, peer.pool) != SWITCH_STATUS_SUCCESS ||
+		switch_socket_create(&peer.listener, SWITCH_INET, SOCK_STREAM, SWITCH_PROTO_TCP, peer.pool) != SWITCH_STATUS_SUCCESS ||
+		switch_socket_bind(peer.listener, addr) != SWITCH_STATUS_SUCCESS ||
+		switch_socket_listen(peer.listener, 1) != SWITCH_STATUS_SUCCESS ||
+		switch_socket_timeout_set(peer.listener, 0) != SWITCH_STATUS_SUCCESS ||
+		switch_socket_addr_get(&addr, SWITCH_FALSE, peer.listener) != SWITCH_STATUS_SUCCESS ||
+		switch_threadattr_create(&attr, peer.pool) != SWITCH_STATUS_SUCCESS ||
+		switch_threadattr_detach_set(attr, 0) != SWITCH_STATUS_SUCCESS) goto done;
+
+	switch_snprintf(url, sizeof(url), "%srtmp://127.0.0.1:%u/live/stalled", options, (unsigned) switch_sockaddr_get_port(addr));
+	if (switch_thread_create(&thread, attr, stalled_rtmp_peer_run, &peer, peer.pool) != SWITCH_STATUS_SUCCESS) goto done;
+	started = SWITCH_TRUE;
+	start = switch_mono_micro_time_now();
+	result->status = switch_core_file_open(&fh, url, 1, 8000, SWITCH_FILE_FLAG_WRITE | SWITCH_FILE_DATA_SHORT, file_pool);
+	result->finished_at = switch_mono_micro_time_now();
+	result->elapsed_ms = (result->finished_at - start) / 1000;
+	if (result->status == SWITCH_STATUS_SUCCESS) switch_core_file_close(&fh);
+
+done:
+	switch_atomic_set(&peer.stop, 1);
+	if (started) {
+		/* A failed join cannot safely release storage still owned by the worker. */
+		switch_status_t join_status = switch_thread_join(&thread_status, thread);
+		if (join_status != SWITCH_STATUS_SUCCESS) abort();
+	}
+	result->greeting_received = peer.greeting_received;
+	result->released_at = peer.released_at;
+	if (peer.listener) switch_socket_close(peer.listener);
+	switch_core_destroy_memory_pool(&peer.pool);
+	return started;
+}
+
 FST_CORE_BEGIN("conf")
 {
 	FST_MODULE_BEGIN(mod_av, mod_av_test)
@@ -250,31 +375,20 @@ FST_CORE_BEGIN("conf")
 		}
 		FST_TEST_END()
 
-		/* 192.0.2.0/24 is TEST-NET-1 (RFC 5737): guaranteed not routable, so the
-		 * connect either stalls or is refused, never succeeds.  Without a connect
-		 * budget a stalled connect runs to ffmpeg's own 5s tcp default; with one it
-		 * must give up inside the configured window. */
+		/* The configured 1000ms budget must interrupt an established handshake,
+		 * not pass because a remote address happens to reject the connection. */
 		FST_TEST_BEGIN(avformat_network_connect_timeout_bounds_open)
 		{
-			switch_file_handle_t fh = { 0 };
-			uint32_t flags = SWITCH_FILE_FLAG_WRITE | SWITCH_FILE_DATA_SHORT;
-			switch_status_t status;
-			switch_time_t start, elapsed_ms;
+			stalled_open_result_t result;
 
-			start = switch_mono_micro_time_now();
-			status = switch_core_file_open(&fh, "rtmp://192.0.2.1:1935/live/unreachable", 1, 8000, flags, fst_pool);
-			elapsed_ms = (switch_mono_micro_time_now() - start) / 1000;
-
+			fst_requires(open_stalled_rtmp("", fst_pool, &result));
+			fst_check(result.greeting_received);
+			fst_check(result.status != SWITCH_STATUS_SUCCESS);
+			fst_check(result.released_at == 0);
+			fst_check(result.elapsed_ms >= 1000);
+			fst_check(result.elapsed_ms < 2500);
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
-							  "unreachable open returned %d after %" SWITCH_INT64_T_FMT "ms\n", status, (int64_t) elapsed_ms);
-
-			/* It must fail, and must not have waited out ffmpeg's default. */
-			fst_check(status != SWITCH_STATUS_SUCCESS);
-			fst_check(elapsed_ms < 4000);
-
-			if (status == SWITCH_STATUS_SUCCESS) {
-				switch_core_file_close(&fh);
-			}
+							  "stalled open returned %d after %" SWITCH_INT64_T_FMT "ms\n", result.status, (int64_t) result.elapsed_ms);
 		}
 		FST_TEST_END()
 
@@ -322,62 +436,39 @@ FST_CORE_BEGIN("conf")
 		}
 		FST_TEST_END()
 
-		/* A recording may tighten the configured budget.  The conf sets 1000ms; this
-		 * asks for 300ms and must be believed, so the open has to return well inside
-		 * the configured window rather than at it. */
+		/* The per-recording 300ms budget must expire before the configured 1000ms. */
 		FST_TEST_BEGIN(avformat_session_connect_timeout_overrides_config)
 		{
-			switch_file_handle_t fh = { 0 };
-			uint32_t flags = SWITCH_FILE_FLAG_WRITE | SWITCH_FILE_DATA_SHORT;
-			switch_status_t status;
-			switch_time_t start, elapsed_ms;
+			stalled_open_result_t result;
 
-			start = switch_mono_micro_time_now();
-			status = switch_core_file_open(&fh, "{network_connect_timeout=300}rtmp://192.0.2.1:1935/live/unreachable",
-										   1, 8000, flags, fst_pool);
-			elapsed_ms = (switch_mono_micro_time_now() - start) / 1000;
-
+			fst_requires(open_stalled_rtmp("{network_connect_timeout=300}", fst_pool, &result));
+			fst_check(result.greeting_received);
+			fst_check(result.status != SWITCH_STATUS_SUCCESS);
+			fst_check(result.released_at == 0);
+			fst_check(result.elapsed_ms >= 300);
+			fst_check(result.elapsed_ms < 800);
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
 							  "per-session 300ms budget returned %d after %" SWITCH_INT64_T_FMT "ms\n",
-							  status, (int64_t) elapsed_ms);
-
-			fst_check(status != SWITCH_STATUS_SUCCESS);
-			/* Comfortably below the configured 1000ms, so this can only pass if the
-			 * per-recording value was the one applied. */
-			fst_check(elapsed_ms < 800);
-
-			if (status == SWITCH_STATUS_SUCCESS) {
-				switch_core_file_close(&fh);
-			}
+							  result.status, (int64_t) result.elapsed_ms);
 		}
 		FST_TEST_END()
 
-		/* The master switch has to reach the whole feature, not just one setting: with
-		 * it off the configured 1000ms budget must stop applying, leaving the open to
-		 * run to ffmpeg's own default.  Asserting it takes *longer* is the only way to
-		 * show the budget was really disabled rather than merely changed. */
+		/* With resiliency off, open must outlast the configured budget and return
+		 * only after the controlled peer closes, not an external network error. */
 		FST_TEST_BEGIN(avformat_session_resiliency_off_disables_budget)
 		{
-			switch_file_handle_t fh = { 0 };
-			uint32_t flags = SWITCH_FILE_FLAG_WRITE | SWITCH_FILE_DATA_SHORT;
-			switch_status_t status;
-			switch_time_t start, elapsed_ms;
+			stalled_open_result_t result;
 
-			start = switch_mono_micro_time_now();
-			status = switch_core_file_open(&fh, "{network_resiliency=false}rtmp://192.0.2.1:1935/live/unreachable",
-										   1, 8000, flags, fst_pool);
-			elapsed_ms = (switch_mono_micro_time_now() - start) / 1000;
-
+			fst_requires(open_stalled_rtmp("{network_resiliency=false}", fst_pool, &result));
+			fst_check(result.greeting_received);
+			fst_check(result.status != SWITCH_STATUS_SUCCESS);
+			fst_check(result.released_at != 0);
+			fst_check(result.finished_at >= result.released_at);
+			fst_check(result.elapsed_ms >= 3000);
+			fst_check(result.elapsed_ms < 6000);
 			switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_INFO,
 							  "resiliency off returned %d after %" SWITCH_INT64_T_FMT "ms\n",
-							  status, (int64_t) elapsed_ms);
-
-			fst_check(status != SWITCH_STATUS_SUCCESS);
-			fst_check(elapsed_ms > 2000);
-
-			if (status == SWITCH_STATUS_SUCCESS) {
-				switch_core_file_close(&fh);
-			}
+							  result.status, (int64_t) result.elapsed_ms);
 		}
 		FST_TEST_END()
 
