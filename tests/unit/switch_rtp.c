@@ -1278,6 +1278,15 @@ static dtls_state_t run_client_cert_verify_case(const char *verify_mode, int pre
 	return state;
 }
 
+static void *SWITCH_THREAD_FUNC delayed_rtp_break_thread(switch_thread_t *thread, void *obj)
+{
+	switch_rtp_t *break_rtp = (switch_rtp_t *)obj;
+
+	switch_sleep(200000);
+	switch_rtp_break(break_rtp);
+	return NULL;
+}
+
 FST_CORE_BEGIN("./conf")
 {
 FST_SUITE_BEGIN(switch_rtp)
@@ -1293,6 +1302,54 @@ FST_TEARDOWN_BEGIN()
 	media_cleanup();
 }
 FST_TEARDOWN_END()
+	FST_TEST_BEGIN(test_break_wakes_blocking_read)
+	{
+		switch_memory_pool_t *test_pool = NULL;
+		switch_rtp_t *break_rtp = NULL;
+		switch_rtp_flag_t break_flags[SWITCH_RTP_FLAG_INVALID] = {0};
+		const char *break_err = NULL;
+		switch_frame_t frame = { 0 };
+		switch_port_t local_port = 0;
+		switch_port_t remote_port = 0;
+		switch_thread_t *thread = NULL;
+		switch_threadattr_t *thd_attr = NULL;
+		switch_status_t status, thread_status;
+		switch_time_t started, elapsed;
+		int remote_fd = -1;
+
+		fst_requires(switch_core_new_memory_pool(&test_pool) == SWITCH_STATUS_SUCCESS);
+		local_port = switch_rtp_request_port(rx_host);
+		fst_requires(local_port > 0);
+		remote_fd = make_udp_sink(&remote_port);
+		fst_requires(remote_fd >= 0);
+
+		/* No timer and no NOBLOCK: the read sleeps in poll() until switch_rtp_break() wakes it. */
+		break_rtp = switch_rtp_new(rx_host, local_port, tx_host, remote_port, TEST_PT, 8000, 20 * 1000,
+			break_flags, "none", &break_err, test_pool);
+		fst_requires(break_rtp != NULL);
+		fst_requires(switch_rtp_ready(break_rtp));
+		switch_rtp_clear_flag(break_rtp, SWITCH_RTP_FLAG_PAUSE);
+
+		switch_threadattr_create(&thd_attr, test_pool);
+		fst_requires(switch_thread_create(&thread, thd_attr, delayed_rtp_break_thread, break_rtp, test_pool) == SWITCH_STATUS_SUCCESS);
+
+		started = switch_time_now();
+		status = switch_rtp_zerocopy_read_frame(break_rtp, &frame, SWITCH_IO_FLAG_NONE);
+		elapsed = switch_time_now() - started;
+		switch_thread_join(&thread_status, thread);
+
+		fst_check(status == SWITCH_STATUS_SUCCESS);
+		fst_check(switch_test_flag(&frame, SFF_CNG));
+		/* the read blocked until the break, and did not wait out the poll timeout (seconds) */
+		fst_check(elapsed >= 150000);
+		fst_check(elapsed < 2000000);
+
+		switch_rtp_destroy(&break_rtp);
+		close(remote_fd);
+		switch_core_destroy_memory_pool(&test_pool);
+	}
+	FST_TEST_END()
+
 	FST_TEST_BEGIN(test_udptl_receive_opaque_packets)
 	{
 		switch_frame_t frame = { 0 };
