@@ -3928,12 +3928,37 @@ FCT_BGN()
 					target_migrated.dtls_restart_deadline_us);
 
 				if (recovery_case == 0) {
-					status = switch_rtp_pvt_dtls_input_from(target_rtp, DTLS_TYPE_RTP,
-						"127.0.0.1", role_case == 0 ? restart_port : target_port,
-						duplicate_peer_flight, duplicate_peer_flight_len);
-					fst_requires(status == SWITCH_STATUS_SUCCESS);
-					status = recv_udp_flight_fd(replay_sink_fd, replayed_target_flight,
-						sizeof(replayed_target_flight), &replayed_target_flight_len);
+					if (role_case == 0) {
+						status = switch_rtp_pvt_dtls_input_from(target_rtp, DTLS_TYPE_RTP,
+							"127.0.0.1", restart_port, duplicate_peer_flight, duplicate_peer_flight_len);
+						fst_requires(status == SWITCH_STATUS_SUCCESS);
+						status = recv_udp_flight_fd(replay_sink_fd, replayed_target_flight,
+							sizeof(replayed_target_flight), &replayed_target_flight_len);
+					} else {
+						/* The old-tuple flight goes through the RTP socket, so the receive path's
+						 * source checks see it before do_dtls() does. */
+						uint8_t read_buf[SWITCH_RTP_MAX_BUF_LEN];
+						uint32_t read_len;
+						switch_payload_t read_pt;
+						switch_frame_flag_t read_flags;
+						int old_tuple_fd = bind_udp_sink_fd(target_port);
+						int read_try;
+
+						fst_requires(old_tuple_fd >= 0);
+						review_regression_owner_adopt_socket(old_tuple_fd);
+						fst_requires(send_udp_packet_fd(old_tuple_fd, switch_rtp_get_local_port(target_rtp),
+							duplicate_peer_flight, duplicate_peer_flight_len) == SWITCH_STATUS_SUCCESS);
+						status = SWITCH_STATUS_TIMEOUT;
+						for (read_try = 0; read_try < 10 && status == SWITCH_STATUS_TIMEOUT; ++read_try) {
+							read_len = sizeof(read_buf);
+							read_pt = 0;
+							read_flags = 0;
+							switch_rtp_read(target_rtp, read_buf, &read_len, &read_pt, &read_flags,
+								SWITCH_IO_FLAG_NOBLOCK);
+							status = recv_udp_flight_fd(replay_sink_fd, replayed_target_flight,
+								sizeof(replayed_target_flight), &replayed_target_flight_len);
+						}
+					}
 					fst_requires(status == SWITCH_STATUS_SUCCESS && replayed_target_flight_len > 0);
 					fst_check(replayed_target_flight_len == original_target_flight_len);
 					fst_check(!memcmp(replayed_target_flight, original_target_flight,
