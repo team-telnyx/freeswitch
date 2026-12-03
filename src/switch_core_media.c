@@ -250,6 +250,7 @@ struct switch_rtp_engine_s {
 	volatile int bundle_drain_state;  /* 0=inactive, 1=starting, 2=running, 3=stopping */
 	switch_thread_t *bundle_drain_thread;
 	uint32_t bundle_drain_generation;
+	int bundle_drain_stop_waiters;    /* stops parked on a concurrent stop's join; under bundle_drain_mutex */
 	switch_frame_buffer_t *bundle_audio_read_fb;
 	switch_frame_t *bundle_audio_read_fb_frame;
 	switch_rtp_packet_t *bundle_audio_read_packet;
@@ -4632,7 +4633,9 @@ static void bundle_drain_thread_stop(switch_core_session_t *session)
 							  "BUNDLE drain stop still waiting on a concurrent join after %d ms\n", waits * 20);
 		}
 
+		v_engine->bundle_drain_stop_waiters++;
 		switch_thread_cond_timedwait(v_engine->bundle_audio_read_cond, smh->bundle_drain_mutex, 20000);
+		v_engine->bundle_drain_stop_waiters--;
 	}
 
 	/* Take ownership of the handle before dropping the mutex. Leaving it visible
@@ -24554,6 +24557,22 @@ SWITCH_DECLARE(int) switch_core_media_test_get_drain_state(switch_core_session_t
 	switch_rtp_engine_t *engine = test_engine(session, SWITCH_MEDIA_TYPE_VIDEO);
 
 	return engine ? (int) engine->bundle_drain_state : -1;
+}
+
+/* How many stops are currently parked waiting for a concurrent stop's join. Lets a
+ * test prove a second stop reached that wait rather than inferring it from a sleep. */
+SWITCH_DECLARE(int) switch_core_media_test_get_drain_stop_waiters(switch_core_session_t *session)
+{
+	switch_rtp_engine_t *engine = test_engine(session, SWITCH_MEDIA_TYPE_VIDEO);
+	int waiters;
+
+	if (!engine) return -1;
+
+	switch_mutex_lock(session->media_handle->bundle_drain_mutex);
+	waiters = engine->bundle_drain_stop_waiters;
+	switch_mutex_unlock(session->media_handle->bundle_drain_mutex);
+
+	return waiters;
 }
 
 SWITCH_DECLARE(void) switch_core_media_test_drain_thread_stop(switch_core_session_t *session)

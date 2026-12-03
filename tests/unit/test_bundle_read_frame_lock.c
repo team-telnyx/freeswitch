@@ -1,8 +1,7 @@
-/* Regression tests for the BUNDLE read and drain defects found alongside
- * TELCORE-453: TELCORE-454 (the flush freeing a frame a reader still holds),
- * TELCORE-455 (bundle_drain_thread_stop leaving the handle joinable twice),
- * TELCORE-456 (the drain thread holding no session read lock) and TELCORE-457
- * (SFF_DYNAMIC copied onto a pool-embedded frame).
+/* Regression tests for four BUNDLE read and drain defects: the flush releasing
+ * a frame a reader still holds, bundle_drain_thread_stop() leaving the handle
+ * joinable twice, the drain thread holding no session read lock, and
+ * SFF_DYNAMIC copied onto a pool-embedded frame.
  *
  * struct switch_media_handle_s and struct switch_rtp_engine_s are private to
  * switch_core_media.c and the drain helpers are static, so these drive the
@@ -400,7 +399,7 @@ FST_CORE_BEGIN("./conf")
 			struct parked_thread park = { 0, 0 };
 			struct stop_job job;
 			switch_status_t st;
-			int waited, second_returned_early;
+			int waited, second_returned_early, waiters;
 
 			session = originate_null_session();
 			fst_requires(session);
@@ -437,8 +436,20 @@ FST_CORE_BEGIN("./conf")
 				job2.session = session;
 				job2.done = 0;
 				fst_requires(switch_thread_create(&stopper2, thd_attr, stop_thread_fn, &job2, pool) == SWITCH_STATUS_SUCCESS);
-				switch_yield(300000);
+
+				/* Wait until the second stop is observably parked on the first one's
+				 * join, or has returned. A sleep alone cannot tell "waiting" from
+				 * "not scheduled yet": a late stopper that only runs after the release
+				 * would find nothing to stop and pass every check below. */
+				for (waited = 0; waited < 500 && !job2.done &&
+						 switch_core_media_test_get_drain_stop_waiters(session) < 1; waited++) {
+					switch_yield(10000);
+				}
+				waiters = switch_core_media_test_get_drain_stop_waiters(session);
 				second_returned_early = job2.done;
+				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
+								  "[TEST] second stop parked on the first stop's join = %d (expect 1)\n", waiters);
+				fst_check(waiters == 1);
 				switch_log_printf(SWITCH_CHANNEL_LOG, SWITCH_LOG_WARNING,
 								  "[TEST] second stop returned while the thread was still running = %d (expect 0)\n",
 								  second_returned_early);
@@ -454,8 +465,10 @@ FST_CORE_BEGIN("./conf")
 				switch_thread_join(&st, stopper2);
 			}
 
+			/* Not `parked`: the first stop already joined it, and joining a thread
+			 * twice is undefined. */
 			switch_thread_join(&st, stopper);
-			switch_thread_join(&st, parked);
+			fst_check(switch_core_media_test_get_drain_stop_waiters(session) == 0);
 
 			switch_channel_hangup(switch_core_session_get_channel(session), SWITCH_CAUSE_NORMAL_CLEARING);
 			switch_core_session_rwunlock(session);
