@@ -981,6 +981,49 @@ FST_CORE_BEGIN(".")
 		}
 		FST_TEST_END()
 
+		/* a damaged speech frame (Q=0) after a SID is decoded as a lost one, which keeps the decoder in DTX:
+		 * the next empty slot is still filled with the comfort noise of the SID */
+		FST_TEST_BEGIN(amrwb_q0_speech_after_sid_keeps_dtx)
+		{
+			switch_codec_t codec = { 0 }, encoder = { 0 };
+			static unsigned char sid_be[] = "\xf4\xf8\xf7\xcf\x78\x00\x80";
+			int16_t pcm[320];
+			unsigned char speech[SWITCH_RECOMMENDED_BUFFER_SIZE], out[SWITCH_RECOMMENDED_BUFFER_SIZE];
+			uint32_t speech_len = sizeof(speech), out_len = sizeof(out), rate = 16000;
+			unsigned int flag = 0;
+			double sid_rms, rms;
+			int i;
+
+			fst_requires(amrwb_init(&codec, "mode-set=0,1,2;octet-align=0", SWITCH_CODEC_FLAG_DECODE, fst_pool) == SWITCH_STATUS_SUCCESS);
+			fst_requires(amrwb_init(&encoder, "mode-set=0,1,2;octet-align=0", SWITCH_CODEC_FLAG_ENCODE, fst_pool) == SWITCH_STATUS_SUCCESS);
+
+			for (i = 0; i < 320; i++) {
+				pcm[i] = (int16_t) (8000 * sin(2 * M_PI * 440 * i / 16000));
+			}
+			fst_requires(switch_core_codec_encode(&encoder, NULL, pcm, sizeof(pcm), 16000, speech, &speech_len, &rate, &flag) == SWITCH_STATUS_SUCCESS);
+			/* bandwidth-efficient: CMR(4) F(1) FT(4) Q(1), so Q is bit 6 of the second byte */
+			fst_requires(speech_len > 2);
+			fst_requires((((speech[0] & 0x07) << 1) | (speech[1] >> 7)) < 9);
+			fst_requires(speech[1] & 0x40);
+			speech[1] &= ~0x40;
+
+			fst_requires(switch_core_codec_decode(&codec, NULL, sid_be, sizeof(sid_be) - 1, 16000, out, &out_len, &rate, &flag) == SWITCH_STATUS_SUCCESS);
+			sid_rms = amrwb_rms(out, out_len);
+			fst_requires(sid_rms > 0);
+			out_len = sizeof(out);
+			fst_requires(switch_core_codec_decode(&codec, NULL, speech, speech_len, 16000, out, &out_len, &rate, &flag) == SWITCH_STATUS_SUCCESS);
+			fst_check(amrwb_in_dtx(&codec));
+
+			fst_check(amrwb_decode_empty_slot(&codec, out, &out_len) == SWITCH_STATUS_SUCCESS);
+			fst_check_int_equals(out_len, 640);
+			rms = amrwb_rms(out, out_len);
+			fst_xcheck(rms > sid_rms / 4 && rms < sid_rms * 4, "comfort noise at the level of the SID");
+
+			switch_core_codec_destroy(&codec);
+			switch_core_codec_destroy(&encoder);
+		}
+		FST_TEST_END()
+
 		/* a payload that is not a whole SID is not cached for relay: the encoder fed with its
 		 * decoded PCM sends its own frame */
 		FST_TEST_BEGIN(amrwb_truncated_sid_not_relayed)

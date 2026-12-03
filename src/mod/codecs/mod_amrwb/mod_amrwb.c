@@ -1343,10 +1343,10 @@ static switch_status_t switch_amrwb_decode(switch_codec_t *codec,
 		 * keeps the DTX state as it is (bfi would make it NO_DATA, which the decoder takes as DTX) */
 		D_IF_decode(context->decoder_state, (frame_type <= SWITCH_AMRWB_SID_FRAME_TYPE && !(frames[f][0] & 0x04)) ? lost_frame : frames[f],
 					(int16_t *) ((uint8_t *) decoded_data + (f - skip) * frame_bytes), 0);
-		/* SPEECH_LOST and NO_DATA leave it as it is */
+		/* SPEECH_LOST and NO_DATA leave it as it is, and so does a Q=0 speech frame (decoded as SPEECH_LOST) */
 		if (frame_type == SWITCH_AMRWB_SID_FRAME_TYPE) {
 			context->in_dtx = (frames[f][0] & 0x04) ? SWITCH_TRUE : context->in_dtx;
-		} else if (frame_type < SWITCH_AMRWB_SID_FRAME_TYPE) {
+		} else if (frame_type < SWITCH_AMRWB_SID_FRAME_TYPE && (frames[f][0] & 0x04)) {
 			context->in_dtx = SWITCH_FALSE;
 		}
 	}
