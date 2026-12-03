@@ -8115,6 +8115,21 @@ static switch_bool_t dtls_update_nominated_destination(switch_rtp_t *rtp_session
 	return updated;
 }
 
+/* After an ICE-restart tuple migration, DTLS from the previous tuple stays acceptable until the restart deadline. */
+static switch_bool_t dtls_restart_old_tuple_allowed(switch_rtp_t *rtp_session, switch_dtls_t *dtls)
+{
+	switch_time_t now;
+
+	if (!dtls || !dtls->preserve_restart_migrated || !dtls->restart_old_peer_addr || !dtls->restart_deadline_us) {
+		return SWITCH_FALSE;
+	}
+
+	now = switch_micro_time_now();
+
+	return (now < dtls->restart_deadline_us &&
+		switch_cmp_addr(rtp_session->from_addr, dtls->restart_old_peer_addr, SWITCH_FALSE)) ? SWITCH_TRUE : SWITCH_FALSE;
+}
+
 static int do_dtls(switch_rtp_t *rtp_session, switch_dtls_t *dtls)
 {
 	int r = 0, ret = 0, len;
@@ -8179,8 +8194,7 @@ static int do_dtls(switch_rtp_t *rtp_session, switch_dtls_t *dtls)
 		}
 
 		if (dtls->preserve_restart_migrated) {
-			if (dtls->restart_old_peer_addr && dtls->restart_deadline_us && now < dtls->restart_deadline_us &&
-				switch_cmp_addr(rtp_session->from_addr, dtls->restart_old_peer_addr, SWITCH_FALSE)) {
+			if (dtls_restart_old_tuple_allowed(rtp_session, dtls)) {
 				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG5,
 					"Accepting bounded old-tuple DTLS input from %s:%u after ICE-restart migration\n",
 					host_from, from_port);
@@ -12246,6 +12260,12 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 				/* got packet which seems to not belong to us, let's make more checks */
 				switch_rtp_inject_dos_packet_t *packet = NULL;
 
+				if (*bytes == sizeof(uint32_t) && *((uint32_t *) &rtp_session->recv_msg) == UINT_MAX &&
+					switch_cmp_addr(rtp_session->from_addr, rtp_session->local_addr, SWITCH_FALSE)) {
+					/* our own ping_socket() wake-up (switch_rtp_break/kill_socket); rtp_common_read handles it */
+					goto done_inject_dos_checks;
+				}
+
 				if ((rtp_session->has_rtp || rtp_session->has_rtcp) && !switch_rtp_test_flag(rtp_session, SWITCH_RTP_FLAG_AUTOADJ)) {
 					/* it's RTP or RTCP (rtcpmux) packet and we aren't in auto-adjustment window anymore. Ignore it! */
 					packet = rtp_session->has_rtp ? &rtp_session->inject_dos.rtp : &rtp_session->inject_dos.rtcp;
@@ -12279,6 +12299,11 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 							found++;
 							break;
 						}
+					}
+
+					if (!found && rtp_session->has_dtls && dtls_restart_old_tuple_allowed(rtp_session, rtp_session->dtls)) {
+						/* delayed flight from the pre-restart tuple; do_dtls() applies the same bounded allowance */
+						found++;
 					}
 
 					switch_mutex_unlock(rtp_session->ice_mutex);
