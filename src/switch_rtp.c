@@ -2631,6 +2631,13 @@ SWITCH_DECLARE(void) switch_rtp_pvt_run_dtls_restart_prepare_test_hook(switch_rt
 	}
 }
 
+SWITCH_DECLARE(void) switch_rtp_pvt_set_first_stun_test(switch_rtp_t *rtp_session, switch_time_t first_stun)
+{
+	if (rtp_session) {
+		rtp_session->first_stun = first_stun;
+	}
+}
+
 SWITCH_DECLARE(void) switch_rtp_pvt_set_dtls_restart_transport_test_hook(switch_rtp_t *rtp_session,
 	switch_rtp_pvt_lock_test_hook_t hook, void *data)
 {
@@ -4070,7 +4077,8 @@ static void handle_ice_at(switch_rtp_t *rtp_session, switch_rtp_ice_t *ice, void
 				pri = (uint32_t *) attr->value;
 				priority = ntohl(*pri);
 				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG8, "|------: %u\n", priority);
-				ok = priority == ice->ice_params->cands[ice->ice_params->chosen[ice->proto]][ice->proto].priority;
+				/* PRIORITY is not secret: match on it only with our MESSAGE-INTEGRITY */
+				ok = stun_auth_valid && priority == ice->ice_params->cands[ice->ice_params->chosen[ice->proto]][ice->proto].priority;
 			}
 			break;
 		}
@@ -4445,8 +4453,8 @@ static void handle_ice_at(switch_rtp_t *rtp_session, switch_rtp_ice_t *ice, void
 		}
 			
 
-		if (!provisional_ice && !ok && ice == &rtp_session->ice && rtp_session->rtcp_ice.ice_params && pri &&
-			*pri == rtp_session->rtcp_ice.ice_params->cands[rtp_session->rtcp_ice.ice_params->chosen[1]][1].priority) {
+		if (!provisional_ice && !ok && ice == &rtp_session->ice && rtp_session->rtcp_ice.ice_params && pri && stun_auth_valid &&
+			ntohl(*pri) == rtp_session->rtcp_ice.ice_params->cands[rtp_session->rtcp_ice.ice_params->chosen[1]][1].priority) {
 			ice = &rtp_session->rtcp_ice;
 			ok = 1;
 		}
@@ -4492,7 +4500,7 @@ static void handle_ice_at(switch_rtp_t *rtp_session, switch_rtp_ice_t *ice, void
 						continue;
 					}
 					for (i = 0; i < icep[j]->ice_params->cand_idx[icep[j]->proto]; i++) {
-						if (icep[j]->ice_params &&  icep[j]->ice_params->cands[i][icep[j]->proto].priority == *pri) {
+						if (stun_auth_valid && icep[j]->ice_params && icep[j]->ice_params->cands[i][icep[j]->proto].priority == ntohl(*pri)) {
 							if (j == IPR_RTP && rtp_session->dtls &&
 								(rtp_session->dtls->preserve_restart_pending ||
 								 rtp_session->dtls->preserve_restart_migrated)) {
@@ -4510,6 +4518,18 @@ static void handle_ice_at(switch_rtp_t *rtp_session, switch_rtp_ice_t *ice, void
 									"ICE preserving recovery DTLS restart tuple, ignoring missed-candidate fallback from %s:%d\n",
 									from_host, from_port);
 								continue;
+							}
+							if (j == IPR_RTP && ice_should_preserve_active_dtls_tuple(rtp_session, icep[j], rtp_session->dtls, SWITCH_FALSE)) {
+								char cur_buf[80] = "";
+								const char *cur_host = switch_get_addr(cur_buf, sizeof(cur_buf), icep[j]->addr);
+
+								if (!ice_candidate_matches_addr(&icep[j]->ice_params->cands[i][icep[j]->proto], cur_host,
+									switch_sockaddr_get_port(icep[j]->addr))) {
+									switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG5,
+										"ICE preserving active DTLS tuple during handshake, ignoring missed-candidate fallback from %s:%d\n",
+										from_host, from_port);
+									continue;
+								}
 							}
 
 							if (j == IPR_RTP) {
