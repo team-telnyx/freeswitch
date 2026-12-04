@@ -533,7 +533,6 @@ struct switch_rtp {
 	uint32_t raw_ts_anchor;		/* last forwarded audio ts sent */
 	switch_time_t raw_ts_anchor_time;
 	uint32_t last_read_ts;
-	uint32_t last_cng_ts;
 	uint32_t last_write_samplecount;
 	uint32_t delay_samples;
 	uint32_t next_write_samplecount;
@@ -12173,14 +12172,6 @@ static switch_status_t read_rtp_packet(switch_rtp_t *rtp_session, switch_size_t 
 	}
 
 
-	if (!rtp_session->flags[SWITCH_RTP_FLAG_PROXY_MEDIA] && !rtp_session->flags[SWITCH_RTP_FLAG_UDPTL] && !rtp_session->flags[SWITCH_RTP_FLAG_VIDEO] &&
-		*bytes && rtp_session->last_rtp_hdr.pt != rtp_session->recv_te &&
-		ts && !rtp_session->jb && !rtp_session->pause_jb && jb_valid(rtp_session) && ts == rtp_session->last_cng_ts) {
-		/* we already sent this frame..... */
-		*bytes = 0;
-		return SWITCH_STATUS_SUCCESS;
-	}
-
 	if (rtp_session->fork.fork_rx.active) {
 
 		switch_fork_state_t *fork = &rtp_session->fork;
@@ -14122,12 +14113,6 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 			uint8_t *data = (uint8_t *) RTP_BODY(rtp_session);
 
 			do_2833(rtp_session);
-
-			if (rtp_session->last_cng_ts == rtp_session->last_read_ts + rtp_session->samples_per_interval) {
-				rtp_session->last_cng_ts = 0;
-			} else {
-				rtp_session->last_cng_ts = rtp_session->last_read_ts + rtp_session->samples_per_interval;
-			}
 
 			memset(data, 0, 2);
 			data[0] = 65;

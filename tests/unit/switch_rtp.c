@@ -262,6 +262,102 @@ static switch_bool_t media_marked_pair_case(int timed, int autoflush, int ignore
 		} \
 	} while (0)
 
+/*
+ * A frame one timer tick late: the timed read before it found nothing and returned CNG for its slot. The frame still
+ * has to come out of the next read (a sender that sends frames in pairs is often one tick late).
+ */
+/*
+ * A CN packet, then speech at the next timestamp: the CN read returns CNG for its slot, and the speech frame after it
+ * has to come out of the next read.
+ */
+static switch_bool_t media_speech_after_cn_case(int timed, const char **why)
+{
+	uint8_t packet[172];
+	switch_frame_t frame = {0};
+	uint16_t seq;
+	switch_bool_t ok = SWITCH_FALSE;
+
+	*why = "setup";
+	if (!media_open(timed)) goto done;
+
+	for (seq = 1; seq <= 3; seq++) {
+		media_audio_packet(packet, seq, 16000 + seq * 160, seq == 1);
+		if (!send_udp_packet(media_fd, media_port, packet, sizeof(packet)) || !media_ready()) goto done;
+		*why = "speech frame not read";
+		if (media_read(&frame, SWITCH_IO_FLAG_NONE) != SWITCH_STATUS_SUCCESS ||
+			switch_test_flag(&frame, SFF_CNG) || frame.seq != seq) goto done;
+	}
+
+	/* CN (payload type 13) at the next timestamp */
+	media_audio_packet(packet, 4, 16000 + 4 * 160, 0);
+	packet[1] = 13;
+	packet[12] = 0x41;
+	packet[13] = 0;
+	if (!send_udp_packet(media_fd, media_port, packet, 14) || !media_ready()) goto done;
+	*why = "CN not read as CNG";
+	if (media_read(&frame, SWITCH_IO_FLAG_NONE) != SWITCH_STATUS_SUCCESS || !switch_test_flag(&frame, SFF_CNG)) goto done;
+
+	media_audio_packet(packet, 5, 16000 + 5 * 160, 1);
+	if (!send_udp_packet(media_fd, media_port, packet, sizeof(packet)) || !media_ready()) goto done;
+	*why = "speech after CN dropped";
+	if (media_read(&frame, SWITCH_IO_FLAG_NONE) != SWITCH_STATUS_SUCCESS ||
+		switch_test_flag(&frame, SFF_CNG) || frame.seq != 5) goto done;
+	*why = "wrong payload";
+	if (frame.datalen != 160 || memcmp(frame.data, packet + 12, 160)) goto done;
+
+	*why = NULL;
+	ok = SWITCH_TRUE;
+ done:
+	media_cleanup();
+	return ok;
+}
+
+static switch_bool_t media_late_frame_case(int autoflush, const char **why)
+{
+	uint8_t packet[172];
+	switch_frame_t frame = {0};
+	switch_rtp_stats_t *stats;
+	uint16_t seq;
+	switch_bool_t ok = SWITCH_FALSE;
+
+	*why = "setup";
+	if (!media_open(1)) goto done;
+	if (autoflush) switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_STICKY_FLUSH);
+
+	for (seq = 1; seq <= 3; seq++) {
+		media_audio_packet(packet, seq, 16000 + seq * 160, seq == 1);
+		if (!send_udp_packet(media_fd, media_port, packet, sizeof(packet)) || !media_ready()) goto done;
+		*why = "on-time frame not read";
+		if (media_read(&frame, SWITCH_IO_FLAG_NONE) != SWITCH_STATUS_SUCCESS ||
+			switch_test_flag(&frame, SFF_CNG) || frame.seq != seq) goto done;
+	}
+
+	/* the next frame is late: the read at its slot finds nothing */
+	*why = "the read before the late frame did not return CNG";
+	if (media_read(&frame, SWITCH_IO_FLAG_NONE) != SWITCH_STATUS_SUCCESS || !switch_test_flag(&frame, SFF_CNG)) goto done;
+
+	for (seq = 4; seq <= 5; seq++) {
+		media_audio_packet(packet, seq, 16000 + seq * 160, 0);
+		if (!send_udp_packet(media_fd, media_port, packet, sizeof(packet)) || !media_ready()) goto done;
+		*why = seq == 4 ? "late frame dropped" : "frame after the late frame not read";
+		if (media_read(&frame, SWITCH_IO_FLAG_NONE) != SWITCH_STATUS_SUCCESS ||
+			switch_test_flag(&frame, SFF_CNG) || frame.seq != seq) goto done;
+		media_audio_packet(packet, seq, 16000 + seq * 160, 0);
+		*why = "wrong payload";
+		if (frame.datalen != 160 || memcmp(frame.data, packet + 12, 160)) goto done;
+	}
+
+	*why = "packets flushed";
+	stats = switch_rtp_get_stats(media_rtp, NULL);
+	if (!stats || stats->inbound.flush_packet_count != 0) goto done;
+
+	*why = NULL;
+	ok = SWITCH_TRUE;
+ done:
+	media_cleanup();
+	return ok;
+}
+
 static switch_bool_t recv_rtp_pt_ts(int fd, switch_payload_t pt, uint32_t *ts, uint8_t *m, int timeout_ms)
 {
 	fd_set read_fds;
@@ -2223,6 +2319,34 @@ FST_TEARDOWN_END()
 	{
 		/* Control: with the marker ignored, both frames of each pair arrive. */
 		MARKED_PAIR_CASES(1);
+	}
+	FST_TEST_END()
+	FST_TEST_BEGIN(test_speech_right_after_cn_is_delivered)
+	{
+		int timed;
+
+		for (timed = 0; timed < 2; timed++) {
+			const char *why = NULL;
+			switch_bool_t ok = media_speech_after_cn_case(timed, &why);
+			char msg[128];
+
+			switch_snprintf(msg, sizeof(msg), "%s read: %s", timed ? "timed" : "untimed", why ? why : "ok");
+			fst_xcheck(ok, msg);
+		}
+	}
+	FST_TEST_END()
+	FST_TEST_BEGIN(test_timed_read_keeps_frame_one_tick_late)
+	{
+		int autoflush;
+
+		for (autoflush = 0; autoflush < 2; autoflush++) {
+			const char *why = NULL;
+			switch_bool_t ok = media_late_frame_case(autoflush, &why);
+			char msg[128];
+
+			switch_snprintf(msg, sizeof(msg), "timed%s read: %s", autoflush ? " autoflush" : "", why ? why : "ok");
+			fst_xcheck(ok, msg);
+		}
 	}
 	FST_TEST_END()
 	FST_TEST_BEGIN(test_marked_pair_after_dtx_gap_keeps_both_frames)
