@@ -22,4 +22,5 @@ rc=0
 ./sipp-based-tests blind_transfer_queued_transfer_to_park || rc=1
 ./sipp-based-tests blind_transfer_xferext_to_park || rc=1
 ./sipp-based-tests blind_transfer_queued_app_resumes_bridge || rc=1
+./sipp-based-tests blind_transfer_target_uuid_bridged_away || rc=1
 exit $rc

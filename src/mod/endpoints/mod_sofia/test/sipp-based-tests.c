@@ -682,7 +682,8 @@ typedef enum {
 	BT_MOVE_REROUTE_BUSY,		/* the same, D rejects with 486 */
 	BT_MOVE_QUEUED_PARK,		/* a running bridge consumes a queued transfer to park */
 	BT_MOVE_QUEUED_SET,		/* a normal queued app resumes the same bridge */
-	BT_MOVE_XFEREXT_PARK		/* the audio loop consumes an xferext event containing park */
+	BT_MOVE_XFEREXT_PARK,		/* the audio loop consumes an xferext event containing park */
+	BT_MOVE_UUID_BRIDGE		/* uuid_bridge moves C to an answered leg D; A goes on with a sleep */
 } bt_move_t;
 
 static int start_bt_sipp(const char *ip, const char *scenario, const char *port, const char *target, const char *hold_ms,
@@ -869,10 +870,12 @@ static switch_bool_t bt_move_transferred_leg(bt_move_t move)
 {
 	char a_uuid[SWITCH_UUID_FORMATTED_LENGTH + 1] = "";
 	char c_uuid[SWITCH_UUID_FORMATTED_LENGTH + 1] = "";
+	char d_uuid[SWITCH_UUID_FORMATTED_LENGTH + 1] = "";
 	char *arg;
 	int loop_count = 250;
 	int queued = move == BT_MOVE_QUEUED_PARK || move == BT_MOVE_QUEUED_SET || move == BT_MOVE_XFEREXT_PARK;
 	switch_bool_t ok;
+	switch_stream_handle_t stream = { 0 };
 
 	while (!*a_uuid && loop_count--) {
 		switch_console_callback_match_t *matches = switch_core_session_findall_matching_var("blind_transfer_deferred_uuid", NULL);
@@ -891,6 +894,7 @@ static switch_bool_t bt_move_transferred_leg(bt_move_t move)
 					}
 					if (!queued) {
 						switch_copy_string(a_uuid, switch_str_nil(uuid), sizeof(a_uuid));
+						switch_copy_string(c_uuid, switch_core_session_get_uuid(c_session), sizeof(c_uuid));
 					} else if (!zstr(uuid) && (a_session = switch_core_session_locate(uuid))) {
 						switch_channel_t *a_channel = switch_core_session_get_channel(a_session);
 
@@ -937,6 +941,28 @@ static switch_bool_t bt_move_transferred_leg(bt_move_t move)
 			switch_core_session_rwunlock(session);
 		}
 		return ok && bt_wait_xferext_parked(a_uuid, c_uuid);
+	}
+	if (move == BT_MOVE_UUID_BRIDGE) {
+		/* A goes on after its bridge, still waiting. D: an answered leg that parks; C has early media,
+		   so uuid_bridge accepts the pair. */
+		arg = switch_mprintf("%s exec_after_bridge_app sleep", a_uuid);
+		ok = bt_api_ok("uuid_setvar", arg);
+		switch_safe_free(arg);
+		arg = switch_mprintf("%s exec_after_bridge_arg 10000", a_uuid);
+		ok = ok && bt_api_ok("uuid_setvar", arg);
+		switch_safe_free(arg);
+		SWITCH_STANDARD_STREAM(stream);
+		ok = ok && switch_api_execute("originate", "{bt_rebridge_peer=true}loopback/7878780008 &park", NULL, &stream) == SWITCH_STATUS_SUCCESS &&
+			stream.data && !strncmp((char *)stream.data, "+OK ", 4);
+		if (ok) {
+			switch_copy_string(d_uuid, (char *)stream.data + 4, sizeof(d_uuid));
+			d_uuid[strcspn(d_uuid, "\r\n")] = '\0';
+			arg = switch_mprintf("%s %s", d_uuid, c_uuid);
+			ok = bt_api_ok("uuid_bridge", arg);
+			switch_safe_free(arg);
+		}
+		switch_safe_free(stream.data);
+		return ok;
 	}
 	if (queued) {
 		return switch_ivr_broadcast(a_uuid, move == BT_MOVE_QUEUED_PARK ? "transfer::7878780007 XML default" :
@@ -986,7 +1012,7 @@ static void blind_transfer_run(const char *ip, const char *target_scenario, cons
 		goto end;
 	}
 	r->started = 1;
-	if (d_scenario || move == BT_MOVE_QUEUED_PARK || move == BT_MOVE_QUEUED_SET || move == BT_MOVE_XFEREXT_PARK) {
+	if (d_scenario || move >= BT_MOVE_QUEUED_PARK) {
 		r->moved = bt_move_transferred_leg(move);
 	} else if (move != BT_MOVE_NONE) {
 		r->moved = bt_move_referrer(move);
@@ -995,6 +1021,10 @@ static void blind_transfer_run(const char *ip, const char *target_scenario, cons
 	r->b_ok = bt_sipp_ok(&b, 15000);
 	r->c_ok = bt_sipp_ok(&c, 15000);
 	r->d_ok = !d_scenario || bt_sipp_ok(&d, 15000);
+	if (move == BT_MOVE_UUID_BRIDGE) {
+		/* D parks again after its bridge to C ends: it is the test's own leg */
+		bt_api_ok("hupall", "NORMAL_CLEARING bt_rebridge_peer true");
+	}
 
 	/* Let the last channels finish before the results are read and the next test starts. */
 	while (loop_count-- && switch_core_session_count()) {
@@ -1541,6 +1571,23 @@ FST_CORE_EX_BEGIN("./conf-sipp", SCF_VG | SCF_USE_SQL)
 			fst_xcheck(r.results == 1 && strstr(r.status, "SIP/2.0 403 Forbidden"), "the final result is not A's hangup failure after xferext");
 			fst_xcheck(r.result_at > r.target_answered_at, "a result was sent at C's late answer");
 			fst_xcheck(r.resume_transfer, "xferext did not invalidate the awaited peer");
+			fst_xcheck(r.referrer_blind_transfer_hangup && r.settled, "the REFER sender or parked calls did not finish");
+			fst_xcheck(r.a_ok && r.b_ok && r.c_ok, "a SIPp peer failed; inspect the *_blind_transfer_*_errors.log files");
+		}
+		FST_TEST_END()
+
+		/* uuid_bridge moves C to another leg D; A goes on waiting. C's late answer in the new
+		   bridge is not A's result: only A's later hangup may send the final failure. */
+		FST_TEST_BEGIN(blind_transfer_target_uuid_bridged_away)
+		{
+			bt_result_t r = { 0 };
+
+			blind_transfer_run(switch_core_get_variable("local_ip_v4"), "sipp-scenarios/uas_blind_transfer_target_left_answer.xml", "6000",
+							   "SIP/2.0 403 Forbidden", BT_MOVE_UUID_BRIDGE, &r);
+			fst_xcheck(r.started && r.moved, "C was not uuid_bridged to D while in early media");
+			fst_xcheck(r.target_answered_at, "C did not answer after the uuid_bridge");
+			fst_xcheck(r.results == 1 && strstr(r.status, "SIP/2.0 403 Forbidden"), "the final result is not A's hangup failure");
+			fst_xcheck(r.result_at > r.target_answered_at, "a result was sent at C's late answer");
 			fst_xcheck(r.referrer_blind_transfer_hangup && r.settled, "the REFER sender or parked calls did not finish");
 			fst_xcheck(r.a_ok && r.b_ok && r.c_ok, "a SIPp peer failed; inspect the *_blind_transfer_*_errors.log files");
 		}

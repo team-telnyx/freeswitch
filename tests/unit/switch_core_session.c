@@ -1177,6 +1177,65 @@ FST_CORE_BEGIN("./conf")
 		}
 		FST_SESSION_END()
 
+		/* A target re-bridged to another peer (uuid_bridge D C) must not confirm the leg it left. */
+		FST_SESSION_BEGIN(blind_transfer_answer_after_target_uuid_bridge)
+		{
+			switch_core_session_t *r_session = NULL;
+			switch_core_session_t *c_session = NULL;
+			switch_core_session_t *d_session = NULL;
+			switch_channel_t *c_channel;
+			switch_channel_t *d_channel;
+			switch_core_session_message_t msg = { 0 };
+
+			r_session = start_peer();
+			c_session = start_peer();
+			d_session = start_peer();
+			fst_check(r_session && c_session && d_session);
+			if (!r_session || !c_session || !d_session) {
+				if (r_session) stop_peer(r_session);
+				if (c_session) stop_peer(c_session);
+				if (d_session) stop_peer(d_session);
+				break;
+			}
+			c_channel = switch_core_session_get_channel(c_session);
+			d_channel = switch_core_session_get_channel(d_session);
+			switch_channel_clear_flag(c_channel, CF_ANSWERED);
+			switch_channel_set_flag(fst_channel, CF_CONFIRM_BLIND_TRANSFER);
+			switch_channel_set_variable(fst_channel, "blind_transfer_uuid", switch_core_session_get_uuid(r_session));
+			msg.message_id = SWITCH_MESSAGE_INDICATE_BRIDGE;
+			msg.from = __FILE__;
+			msg.string_arg = switch_core_session_get_uuid(c_session);
+			fst_check(switch_core_session_receive_message(fst_session, &msg) == SWITCH_STATUS_SUCCESS);
+			fst_check_string_equals(switch_str_nil(switch_channel_get_variable(c_channel, "blind_transfer_deferred_uuid")),
+								switch_core_session_get_uuid(fst_session));
+
+			/* markers naming the new peer are a same-peer handoff and stay; D's wait for another peer does not */
+			switch_channel_set_variable(d_channel, "blind_transfer_deferred_uuid", switch_core_session_get_uuid(c_session));
+			switch_channel_set_variable(d_channel, "blind_transfer_deferred_peer", switch_core_session_get_uuid(r_session));
+			switch_channel_set_variable(c_channel, "blind_transfer_deferred_peer", switch_core_session_get_uuid(d_session));
+
+			fst_check(switch_ivr_uuid_bridge(switch_core_session_get_uuid(d_session), switch_core_session_get_uuid(c_session)) == SWITCH_STATUS_SUCCESS);
+			fst_check(switch_channel_get_variable(c_channel, "blind_transfer_deferred_uuid") == NULL);
+			fst_check(switch_channel_get_variable(d_channel, "blind_transfer_deferred_peer") == NULL);
+			fst_check_string_equals(switch_str_nil(switch_channel_get_variable(d_channel, "blind_transfer_deferred_uuid")),
+								switch_core_session_get_uuid(c_session));
+			fst_check_string_equals(switch_str_nil(switch_channel_get_variable(c_channel, "blind_transfer_deferred_peer")),
+								switch_core_session_get_uuid(d_session));
+			switch_channel_set_variable(d_channel, "blind_transfer_deferred_uuid", NULL);
+			switch_channel_set_variable(c_channel, "blind_transfer_deferred_peer", NULL);
+			switch_channel_mark_answered(c_channel);
+			fst_check(switch_atomic_read(&blind_transfer_response_count) == 0);
+			fst_check(switch_channel_test_flag(fst_channel, CF_CONFIRM_BLIND_TRANSFER));
+
+			fst_check(switch_ivr_blind_transfer_ack(fst_session, SWITCH_FALSE) == SWITCH_STATUS_SUCCESS);
+			fst_check(switch_atomic_read(&blind_transfer_response_count) == 1);
+			fst_check(blind_transfer_response_numeric_arg == 0);
+			stop_peer(r_session);
+			stop_peer(c_session);
+			stop_peer(d_session);
+		}
+		FST_SESSION_END()
+
 		/* The queued transfer's bridge resume is obsolete even if its old peer has
 		   already answered. This models the gate; SIPp covers the actual queue consumer. */
 		FST_SESSION_BEGIN(blind_transfer_stale_bridge_during_transfer)

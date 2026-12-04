@@ -2545,6 +2545,18 @@ SWITCH_DECLARE(switch_status_t) switch_ivr_multi_threaded_bridge(switch_core_ses
 	return status;
 }
 
+/* A leg bridged to another peer no longer confirms, or waits for, a deferred blind transfer of the
+   peer it left. A re-bridge of the same pair keeps both. */
+static void clear_blind_transfer_deferral(switch_channel_t *channel, const char *peer_uuid)
+{
+	if (strcmp(switch_str_nil(switch_channel_get_variable(channel, "blind_transfer_deferred_uuid")), peer_uuid)) {
+		switch_channel_set_variable(channel, "blind_transfer_deferred_uuid", NULL);
+	}
+	if (strcmp(switch_str_nil(switch_channel_get_variable(channel, "blind_transfer_deferred_peer")), peer_uuid)) {
+		switch_channel_set_variable(channel, "blind_transfer_deferred_peer", NULL);
+	}
+}
+
 static void cleanup_proxy_mode_b(switch_core_session_t *session)
 {
 	switch_channel_t *channel = switch_core_session_get_channel(session);
@@ -2671,6 +2683,9 @@ SWITCH_DECLARE(switch_status_t) switch_ivr_uuid_bridge(const char *originator_uu
 			switch_channel_set_variable(originatee_channel, SWITCH_BRIDGE_UUID_VARIABLE, switch_core_session_get_uuid(originator_session));
 			switch_channel_set_variable(originatee_channel, SWITCH_SIGNAL_BOND_VARIABLE, switch_core_session_get_uuid(originator_session));
 			set_bridge_codec_vars(originator_channel, originatee_channel);
+
+			clear_blind_transfer_deferral(originator_channel, switch_core_session_get_uuid(originatee_session));
+			clear_blind_transfer_deferral(originatee_channel, switch_core_session_get_uuid(originator_session));
 
 
 			originator_cp = switch_channel_get_caller_profile(originator_channel);
