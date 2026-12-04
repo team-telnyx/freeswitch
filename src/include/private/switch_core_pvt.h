@@ -348,6 +348,9 @@ void switch_core_session_init(switch_memory_pool_t *pool);
 void switch_core_session_uninit(void);
 /* drop the media bugs' copy of the read codec; the next frame copies the current read codec */
 void switch_core_session_refresh_bug_codec(switch_core_session_t *session);
+/* whether an empty read from codec (SWITCH_CODEC_FLAG_NATIVE_DTX) would get comfort noise from
+ * switch_core_session_native_dtx_fill(), without decoding one */
+switch_bool_t switch_core_native_dtx_active(switch_core_session_t *session, switch_codec_t *codec);
 void switch_core_state_machine_init(switch_memory_pool_t *pool);
 switch_memory_pool_t *switch_core_memory_init(void);
 void switch_core_memory_stop(void);

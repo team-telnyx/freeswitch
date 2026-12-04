@@ -541,6 +541,24 @@ struct switch_ivr_bridge_data {
 };
 typedef struct switch_ivr_bridge_data switch_ivr_bridge_data_t;
 
+/* the L16 codec of the frames the bridge generates, at rate: set up on first use, again when the rate changes */
+static switch_status_t bridge_fill_codec(switch_codec_t *codec, switch_bool_t *ready, uint32_t rate, uint32_t ms, switch_core_session_t *session)
+{
+	if (*ready && codec->implementation->actual_samples_per_second == rate) {
+		return SWITCH_STATUS_SUCCESS;
+	}
+	if (*ready) {
+		switch_core_codec_destroy(codec);
+		*ready = SWITCH_FALSE;
+	}
+	if (switch_core_codec_init(codec, "L16", NULL, NULL, rate, ms, 1, SWITCH_CODEC_FLAG_ENCODE | SWITCH_CODEC_FLAG_DECODE, NULL,
+							   switch_core_session_get_pool(session)) != SWITCH_STATUS_SUCCESS) {
+		return SWITCH_STATUS_FALSE;
+	}
+	*ready = SWITCH_TRUE;
+	return SWITCH_STATUS_SUCCESS;
+}
+
 static void *audio_bridge_thread(switch_thread_t *thread, void *obj)
 {
 	switch_ivr_bridge_data_t *data = obj;
@@ -555,6 +573,7 @@ static void *audio_bridge_thread(switch_thread_t *thread, void *obj)
 	const char *app_name = NULL, *app_arg = NULL;
 	int inner_bridge = 0, exec_check = 0;
 	switch_codec_t silence_codec = { 0 };
+	switch_bool_t silence_codec_ready = SWITCH_FALSE, accept_cng = SWITCH_FALSE;
 	switch_frame_t silence_frame = { 0 };
 	int16_t silence_data[SWITCH_RECOMMENDED_BUFFER_SIZE / 2] = { 0 };
 	const char *silence_var;
@@ -674,6 +693,7 @@ static void *audio_bridge_thread(switch_thread_t *thread, void *obj)
 		switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session_a), SWITCH_LOG_NOTICE, "Audio bridge thread: accept_cng %p\n", (void*)session_a);
 #endif
 		switch_channel_set_flag(chan_b, CF_ACCEPT_CNG);
+		accept_cng = SWITCH_TRUE;
 	}
 
 	if ((continuous_silence_var = switch_channel_get_variable(chan_a, "bridge_warn_continuous_silence"))) {
@@ -734,25 +754,12 @@ static void *audio_bridge_thread(switch_thread_t *thread, void *obj)
 		}
 
 		if (silence_val) {
-			if (switch_core_codec_init(&silence_codec,
-									   "L16",
-									   NULL,
-									   NULL,
-									   read_impl.actual_samples_per_second,
-									   read_impl.microseconds_per_packet / 1000,
-									   1,
-									   SWITCH_CODEC_FLAG_ENCODE | SWITCH_CODEC_FLAG_DECODE,
-									   NULL, switch_core_session_get_pool(session_a)) != SWITCH_STATUS_SUCCESS) {
-
+			if (bridge_fill_codec(&silence_codec, &silence_codec_ready, read_impl.actual_samples_per_second,
+								  read_impl.microseconds_per_packet / 1000, session_a) != SWITCH_STATUS_SUCCESS) {
 				silence_val = 0;
 			} else {
 				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session_a), SWITCH_LOG_DEBUG, "Setup generated silence from %s to %s at %d\n", switch_channel_get_name(chan_a),
 								  switch_channel_get_name(chan_b), silence_val);
-				silence_frame.codec = &silence_codec;
-				silence_frame.data = silence_data;
-				silence_frame.buflen = sizeof(silence_data);
-				silence_frame.datalen = read_impl.decoded_bytes_per_packet;
-				silence_frame.samples = silence_frame.datalen / sizeof(int16_t);
 			}
 		}
 	} else {
@@ -1231,7 +1238,21 @@ static void *audio_bridge_thread(switch_thread_t *thread, void *obj)
 				/* far end still sending its own silence descriptors */
 				native_dtx = switch_core_session_native_dtx_hold(session_a, session_b);
 
-				if (silence_val && !native_dtx) {
+				silence_frame.data = silence_data;
+				silence_frame.buflen = sizeof(silence_data);
+
+				/* far end in DTX: the comfort noise its last silence descriptor describes, unless bridge_accept_cng passes
+				 * the CNG on (CF_ACCEPT_CNG alone is not enough: loopback legs always set it) */
+				if (!native_dtx && !accept_cng &&
+					switch_core_session_native_dtx_fill(session_a, session_b, &silence_frame) == SWITCH_STATUS_SUCCESS &&
+					bridge_fill_codec(&silence_codec, &silence_codec_ready, silence_frame.rate, read_impl.microseconds_per_packet / 1000,
+									  session_a) == SWITCH_STATUS_SUCCESS) {
+					silence_frame.codec = &silence_codec;
+					read_frame = &silence_frame;
+				} else if (silence_val && !native_dtx && silence_codec_ready) {
+					silence_frame.codec = &silence_codec;
+					silence_frame.datalen = silence_codec.implementation->decoded_bytes_per_packet;
+					silence_frame.samples = silence_frame.datalen / sizeof(int16_t);
 					switch_generate_sln_silence((int16_t *) silence_frame.data, silence_frame.samples,
 												read_impl.number_of_channels, silence_val);
 					read_frame = &silence_frame;
@@ -1299,7 +1320,7 @@ static void *audio_bridge_thread(switch_thread_t *thread, void *obj)
 #endif
 
 
-	if (silence_val) {
+	if (silence_codec_ready) {
 		switch_core_codec_destroy(&silence_codec);
 	}
 

@@ -485,6 +485,14 @@ cnt_with_cng:
 				if (other_session_bugs && switch_core_session_native_dtx_hold(session, other_session)) {
 					other_session_bugs = 0;
 				}
+				/* far end in DTX: the CNG stays for the bridge, which fills it from the decoder that decodes the far end's
+				 * frames on the partner's write path (this read codec). Filled here, the slot would be encoded with it and
+				 * decoded by it once more on that path, which ends the decoder's DTX. Not with bridge_accept_cng: the
+				 * bridge passes the CNG on then, and the partner's bugs still need a frame per slot */
+				if (other_session_bugs && !switch_channel_var_true(switch_core_session_get_channel(session), "bridge_accept_cng") &&
+					switch_core_native_dtx_active(session, session->real_read_codec ? session->real_read_codec : session->read_codec)) {
+					other_session_bugs = 0;
+				}
 				switch_core_session_rwunlock(other_session);
 			}
 

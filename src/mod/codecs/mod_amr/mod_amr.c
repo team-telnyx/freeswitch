@@ -131,7 +131,12 @@ struct amr_context {
 	int max_red;
 	int debug;
 	switch_mutex_t *mutex;
+	/* the last frame decoded was a SID (no speech frame since): the far end is in DTX */
+	switch_bool_t in_dtx;
 };
+
+#define SWITCH_AMR_SID_FRAME_TYPE 8
+#define SWITCH_AMR_NO_DATA_TOC ((15 << 3) | (1 << 2))
 
 #define SWITCH_AMR_DEFAULT_BITRATE AMR_BITRATE_1220
 
@@ -578,9 +583,23 @@ static switch_status_t switch_amr_decode(switch_codec_t *codec,
 	struct amr_context *context = codec->private_info;
 	unsigned char buf[SWITCH_AMR_OUT_MAX_SIZE];
 	uint8_t tmp[SWITCH_AMR_OUT_MAX_SIZE];
+	int frame_type;
 
 	if (!context || encoded_data_len > SWITCH_AMR_OUT_MAX_SIZE) {
 		goto decode_error;
+	}
+
+	/* an empty slot between the far end's SIDs (SWITCH_CODEC_FLAG_NATIVE_DTX): the decoder continues the comfort noise
+	 * of the last SID (NO_DATA, TS 26.093). Without a SID since the last speech frame it is a gap, not DTX: no audio */
+	if (flag && (*flag & SFF_CNG) && !encoded_data_len) {
+		if (!context->in_dtx) {
+			*decoded_data_len = 0;
+			return SWITCH_STATUS_BREAK;
+		}
+		tmp[0] = SWITCH_AMR_NO_DATA_TOC;
+		Decoder_Interface_Decode(context->decoder_state, tmp, (int16_t *) decoded_data, 0);
+		*decoded_data_len = codec->implementation->decoded_bytes_per_packet;
+		return SWITCH_STATUS_SUCCESS;
 	}
 
 	memcpy(buf, encoded_data, encoded_data_len);
@@ -611,6 +630,14 @@ static switch_status_t switch_amr_decode(switch_codec_t *codec,
 
 	Decoder_Interface_Decode(context->decoder_state, tmp, (int16_t *) decoded_data, 0);
 	*decoded_data_len = codec->implementation->decoded_bytes_per_packet;
+
+	/* SPEECH_LOST and NO_DATA leave it as it is */
+	frame_type = (tmp[0] >> 3) & 0x0f;
+	if (frame_type == SWITCH_AMR_SID_FRAME_TYPE && (tmp[0] & 0x04)) {
+		context->in_dtx = SWITCH_TRUE;
+	} else if (frame_type < SWITCH_AMR_SID_FRAME_TYPE) {
+		context->in_dtx = SWITCH_FALSE;
+	}
 
 	return SWITCH_STATUS_SUCCESS;
 
@@ -654,6 +681,10 @@ static switch_status_t switch_amr_control(switch_codec_t *codec,
 
 				*rtype = SCCT_STRING;
 				*ret_data = (void *) (amr_fmtp_octet_align((const char *) cmd_arg) == octet_align ? "false" : "true");
+			} else if (!zstr(command) && !strcasecmp(command, "in_dtx") && rtype && ret_data) {
+				/* whether an empty slot decodes as comfort noise (SWITCH_CODEC_FLAG_NATIVE_DTX), without decoding one */
+				*rtype = SCCT_STRING;
+				*ret_data = (void *) (context->in_dtx ? "true" : "false");
 			}
 		}
 		break;
