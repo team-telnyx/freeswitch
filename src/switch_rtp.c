@@ -533,7 +533,6 @@ struct switch_rtp {
 	uint32_t raw_ts_anchor;		/* last forwarded audio ts sent */
 	switch_time_t raw_ts_anchor_time;
 	uint32_t last_read_ts;
-	uint32_t prev_read_ts;
 	uint32_t last_cng_ts;
 	uint32_t last_write_samplecount;
 	uint32_t delay_samples;
@@ -12419,7 +12418,6 @@ fork_end:
 	}
 
 	if (ts) {
-		rtp_session->prev_read_ts = rtp_session->last_read_ts;
 		rtp_session->last_read_ts = ts;
 	}
 
@@ -12494,13 +12492,8 @@ fork_end:
 				return status;
 			}
 		} else {
-			if (rtp_session->last_rtp_hdr.m && rtp_session->last_rtp_hdr.pt != rtp_session->recv_te &&
-				!rtp_session->flags[SWITCH_RTP_FLAG_VIDEO] &&
-				!rtp_session->flags[SWITCH_RTP_FLAG_BUNDLE_ACCEPT_ANY_PT] &&
-				!(rtp_session->rtp_bugs & RTP_BUG_IGNORE_MARK_BIT) &&
-				rtp_session->last_read_ts - rtp_session->prev_read_ts < rtp_session->samples_per_interval * 3) {  
-				switch_rtp_set_flag(rtp_session, SWITCH_RTP_FLAG_FLUSH);
-			} else if (rtp_session->last_jb_read_ssrc && rtp_session->last_jb_read_ssrc != read_ssrc) {
+			/* A marker bit alone does not flush: see rtp_common_read(). */
+			if (rtp_session->last_jb_read_ssrc && rtp_session->last_jb_read_ssrc != read_ssrc) {
 				switch_rtp_set_flag(rtp_session, SWITCH_RTP_FLAG_FLUSH);
 			}
 		}
@@ -13921,13 +13914,15 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 			goto recvfrom;
 		}
 
-		if (bytes && rtp_session->last_rtp_hdr.m && rtp_session->last_rtp_hdr.pt != rtp_session->recv_te &&
-			!rtp_session->flags[SWITCH_RTP_FLAG_VIDEO] &&
-			!rtp_session->flags[SWITCH_RTP_FLAG_TEXT] &&
-			!rtp_session->flags[SWITCH_RTP_FLAG_BUNDLE_ACCEPT_ANY_PT] &&
-			!(rtp_session->rtp_bugs & RTP_BUG_IGNORE_MARK_BIT)) {
-			rtp_flush_read_buffer(rtp_session, SWITCH_RTP_FLUSH_ONCE);
-		}
+		/*
+		 * No flush on an audio marker bit. Packets queued behind a marked
+		 * packet belong to the talkspurt it starts, so flushing them dropped
+		 * the start of every talkspurt from senders that send frames in
+		 * bursts. A backlog is caught up by autoflush (on by default during
+		 * a bridge) or the jitter buffer. A timed session with neither (not
+		 * bridged, no jitter buffer) works it off when the sender pauses,
+		 * e.g. in the far end's silence.
+		 */
 
 		if (rtp_session->last_rtp_hdr.pt == rtp_session->cng_pt || rtp_session->last_rtp_hdr.pt == 13) {
 			*flags |= SFF_NOT_AUDIO;
