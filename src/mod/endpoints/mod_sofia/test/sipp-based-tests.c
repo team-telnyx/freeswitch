@@ -1761,9 +1761,6 @@ FST_CORE_EX_BEGIN("./conf-sipp", SCF_VG | SCF_USE_SQL)
 		}
 		FST_TEST_END()
 
-		/* The A leg runs bridge with hangup_after_bridge=false and its dialplan goes on to park,
-		   with no park_after_bridge: the way a Call Control transfer runs. The A leg outlives the
-		   bridge, so its playback must not report a hangup cause. */
 		/* The A leg runs bridge, so it is the originator, and a transfer moves it to a park while
 		   the B leg plays. The transfer clears the bond of the B leg before the bridge ends. The
 		   bridge exit of the A leg must still stop that playback, or the A leg waits for its end. */
@@ -1783,6 +1780,9 @@ FST_CORE_EX_BEGIN("./conf-sipp", SCF_VG | SCF_USE_SQL)
 		}
 		FST_TEST_END()
 
+		/* The A leg runs bridge with hangup_after_bridge=false and its dialplan goes on to park,
+		   with no park_after_bridge: the way a Call Control transfer runs. The A leg outlives the
+		   bridge, so its playback must not report a hangup cause. */
 		FST_TEST_BEGIN(peer_hangup_reports_no_cause_on_a_leg_whose_dialplan_goes_on)
 		{
 			sb_result_t r = { 0 };
