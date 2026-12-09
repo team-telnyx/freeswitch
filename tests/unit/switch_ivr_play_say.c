@@ -1109,6 +1109,57 @@ FST_CORE_BEGIN("./conf_playsay")
 		}
 		FST_TEST_END()
 
+		FST_TEST_BEGIN(aborted_bridge_set_up_does_not_keep_the_originator_flag)
+		{
+			switch_core_session_t *session, *peer;
+			struct bond_playback_result result;
+			int setup;
+
+			fst_requires_module("mod_loopback");
+			session = start_bond_peer();
+			peer = start_bond_peer();
+			fst_check(session != NULL);
+			fst_check(peer != NULL);
+			if (session && peer) {
+				switch_channel_t *channel = switch_core_session_get_channel(session);
+				switch_channel_t *peer_channel = switch_core_session_get_channel(peer);
+
+				/* A peer with no answer, early media or ringing: the set-up gives up at
+				 * once, and the leg goes on in its dialplan */
+				switch_channel_clear_flag(peer_channel, CF_ANSWERED);
+				switch_channel_clear_flag(peer_channel, CF_EARLY_MEDIA);
+				switch_channel_clear_flag(peer_channel, CF_RING_READY);
+				switch_channel_set_variable(channel, "continue_on_fail", "true");
+				fst_check(switch_ivr_multi_threaded_bridge(session, peer, NULL, NULL, NULL) != SWITCH_STATUS_SUCCESS);
+				fst_check(!switch_channel_test_flag(channel, CF_BRIDGE_ORIGINATOR));
+				fst_check(switch_channel_ready(channel));
+
+				/* A later unbridged bond: its hangup must not stop this leg's playback */
+				setup = run_unbridged_bond_case(session, SWITCH_ORIGINATE_SIGNAL_BOND_VARIABLE, &result);
+				report_bond_playback("aborted_bridge_set_up_does_not_keep_the_originator_flag", "originate", session, setup, &result);
+				fst_check(setup);
+				fst_check(result.hangup_completed_first);
+				fst_check(result.stopped != NULL);
+				if (result.stopped) {
+					fst_check_string_equals(switch_event_get_header(result.stopped, "Playback-Status"), "done");
+					fst_check_string_equals(switch_event_get_header(result.stopped, "Hangup-Cause"), NULL);
+					switch_event_destroy(&result.stopped);
+				}
+				fst_check(!switch_channel_get_variable(channel, SWITCH_PLAYBACK_PEER_HANGUP_VARIABLE));
+				fst_check(!switch_channel_test_flag(channel, CF_STOP_BROADCAST));
+				fst_check(switch_channel_ready(channel));
+			}
+			if (peer) {
+				switch_channel_hangup(switch_core_session_get_channel(peer), SWITCH_CAUSE_NORMAL_CLEARING);
+				switch_core_session_rwunlock(peer);
+			}
+			if (session) {
+				switch_channel_hangup(switch_core_session_get_channel(session), SWITCH_CAUSE_NORMAL_CLEARING);
+				switch_core_session_rwunlock(session);
+			}
+		}
+		FST_TEST_END()
+
 		FST_TEST_BEGIN(broadcast_peer_check_ignores_originate_bond)
 		{
 			const char *kinds[] = { "absent", "stale", "live", "missing" };

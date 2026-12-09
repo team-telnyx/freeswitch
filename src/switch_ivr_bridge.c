@@ -2148,6 +2148,7 @@ SWITCH_DECLARE(switch_status_t) switch_ivr_multi_threaded_bridge(switch_core_ses
 	switch_channel_state_t state;
 	switch_event_t *event;
 	int br = 0;
+	int originator_cleared = 0;
 	int inner_bridge = switch_channel_test_flag(caller_channel, CF_INNER_BRIDGE);
 	const char *var;
 	switch_call_cause_t cause;
@@ -2379,6 +2380,7 @@ SWITCH_DECLARE(switch_status_t) switch_ivr_multi_threaded_bridge(switch_core_ses
 			audio_bridge_thread(NULL, (void *) a_leg);
 
 			switch_channel_clear_flag_recursive(caller_channel, CF_BRIDGE_ORIGINATOR);
+			originator_cleared = 1;
 
 			/* Only onto a peer that is still in this bridge: still bridged, with
 			 * a bond that names this leg or no bond at all. A transfer of this
@@ -2496,6 +2498,12 @@ SWITCH_DECLARE(switch_status_t) switch_ivr_multi_threaded_bridge(switch_core_ses
 	}
 
   done:
+
+	/* An aborted set-up skips the clear above. Drop the reference this call
+	 * added, so the flag means a bridge that is being set up or is running. */
+	if (!originator_cleared) {
+		switch_channel_clear_flag_recursive(caller_channel, CF_BRIDGE_ORIGINATOR);
+	}
 
 	switch_channel_set_variable(peer_channel, "call_uuid", switch_core_session_get_uuid(peer_session));
 
