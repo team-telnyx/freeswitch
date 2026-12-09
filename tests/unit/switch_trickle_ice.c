@@ -1353,9 +1353,11 @@ typedef struct ready_restart_response_first_result_s {
 	switch_rtp_pvt_transport_snapshot_t before;
 	switch_rtp_pvt_transport_snapshot_t activated;
 	switch_rtp_pvt_transport_snapshot_t after_role_conflict;
+	switch_rtp_pvt_transport_snapshot_t after_wrong_password;
 	switch_rtp_pvt_transport_snapshot_t after_response;
 	switch_bool_t restart_pending_after_activation;
 	switch_bool_t restart_pending_after_role_conflict;
+	switch_bool_t restart_pending_after_wrong_password;
 	switch_bool_t restart_pending_after_response;
 	switch_bool_t srtp_round_trip;
 } ready_restart_response_first_result_t;
@@ -1487,6 +1489,16 @@ static switch_status_t run_ready_restart_response_first_case(switch_bool_t promo
 		sizeof(ordinary_id)) != SWITCH_STATUS_SUCCESS) {
 		goto done;
 	}
+	/* The response to that check, signed with the wrong password: it must not commit the restart. */
+	stun_len = build_authenticated_ice_response(stun_packet, sizeof(stun_packet), ordinary_id,
+		"responseFirstWrongPassword1234561", "127.0.0.1", restart_port);
+	if (switch_rtp_pvt_handle_ice_from(target_rtp, IPR_RTP, "127.0.0.1", restart_port,
+		stun_packet, stun_len) != SWITCH_STATUS_SUCCESS ||
+		switch_rtp_pvt_get_transport_snapshot(target_rtp, IPR_RTP, &result->after_wrong_password) !=
+		SWITCH_STATUS_SUCCESS) {
+		goto done;
+	}
+	result->restart_pending_after_wrong_password = switch_rtp_pvt_ice_restart_pending(target_rtp);
 	stun_len = build_authenticated_ice_response(stun_packet, sizeof(stun_packet), ordinary_id,
 		remote_pwd, "127.0.0.1", restart_port);
 	if (switch_rtp_pvt_handle_ice_from(target_rtp, IPR_RTP, "127.0.0.1", restart_port,
@@ -3552,6 +3564,11 @@ FCT_BGN()
 			fst_check((promoted.after_role_conflict.ice_type & ICE_CONTROLLED) == 0);
 			fst_check(promoted.restart_pending_after_role_conflict == SWITCH_TRUE);
 			fst_check(promoted.after_role_conflict.rtp_remote_port == 18810);
+			fst_check(promoted.after_wrong_password.dtls_state == DS_READY);
+			fst_check(promoted.after_wrong_password.rtp_remote_port == 18810);
+			fst_check(promoted.after_wrong_password.rtcp_remote_port == 18810);
+			fst_check(promoted.after_wrong_password.dtls_remote_port == 18810);
+			fst_check(promoted.restart_pending_after_wrong_password == SWITCH_TRUE);
 			fst_check(promoted.after_response.dtls_context == promoted.before.dtls_context);
 			fst_check(promoted.after_response.dtls_ssl == promoted.before.dtls_ssl);
 			fst_check(promoted.after_response.dtls_state == DS_READY);
@@ -3575,6 +3592,11 @@ FCT_BGN()
 			fst_check(controlled.activated.rtp_remote_port == 18820);
 			fst_check(controlled.activated.rtcp_remote_port == 18820);
 			fst_check(controlled.activated.dtls_remote_port == 18820);
+			fst_check(controlled.after_wrong_password.dtls_state == DS_READY);
+			fst_check(controlled.after_wrong_password.rtp_remote_port == 18820);
+			fst_check(controlled.after_wrong_password.rtcp_remote_port == 18820);
+			fst_check(controlled.after_wrong_password.dtls_remote_port == 18820);
+			fst_check(controlled.restart_pending_after_wrong_password == SWITCH_TRUE);
 			fst_check(controlled.after_response.dtls_context == controlled.before.dtls_context);
 			fst_check(controlled.after_response.dtls_ssl == controlled.before.dtls_ssl);
 			fst_check(controlled.after_response.dtls_state == DS_READY);

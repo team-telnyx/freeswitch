@@ -3965,6 +3965,36 @@ static void handle_ice_at(switch_rtp_t *rtp_session, switch_rtp_ice_t *ice, void
 
 	}
 
+	if ((ice->type & ICE_VANILLA) && ice->verify_integrity) {
+		/* Verify before any ICE state is touched, over the pristine wire bytes (not the byte-swapped
+		   host-order buf). Key by type: request with our local password, response/error-response with
+		   the remote password. Indications carry no MESSAGE-INTEGRITY and drive no state, so drop them. */
+		const char *ikey = NULL;
+
+		switch (packet->header.type) {
+		case SWITCH_STUN_BINDING_REQUEST:
+			ikey = ice->pass;
+			break;
+		case SWITCH_STUN_BINDING_RESPONSE:
+		case SWITCH_STUN_BINDING_ERROR_RESPONSE:
+			ikey = ice->rpass;
+			break;
+		default:
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG8,
+							  "%s ignoring unauthenticated STUN %s from %s:%d\n", rtp_type(rtp_session),
+							  switch_stun_value_to_name(SWITCH_STUN_TYPE_PACKET_TYPE, packet->header.type), from_host, from_port);
+			goto end;
+		}
+
+		if (switch_stun_packet_verify_integrity((const uint8_t *)data, (uint32_t)cpylen, ikey) != SWITCH_STATUS_SUCCESS) {
+			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_WARNING,
+							  "%s STUN MESSAGE-INTEGRITY verification failed; dropping %s from %s:%d\n",
+							  rtp_type(rtp_session),
+							  switch_stun_value_to_name(SWITCH_STUN_TYPE_PACKET_TYPE, packet->header.type), from_host, from_port);
+			goto end;
+		}
+	}
+
 	rtp_session->last_stun = switch_micro_time_now();
 
 	if (!rtp_session->first_stun) {
@@ -10507,6 +10537,7 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_activate_ice(switch_rtp_t *rtp_sessio
 	ice->ice_params = ice_params;
 	ice->pass = "";
 	ice->rpass = "";
+	ice->verify_integrity = 0;
 	ice->next_run = switch_micro_time_now();
 	ice->initializing = 1;
 
@@ -10516,6 +10547,11 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_activate_ice(switch_rtp_t *rtp_sessio
 
 	if (rpassword) {
 		ice->rpass = switch_core_strdup(rtp_session->pool, rpassword);
+	}
+
+	/* On unless the channel sets ice_verify_message_integrity to false. */
+	if ((type & ICE_VANILLA) && !switch_channel_var_false(switch_core_session_get_channel(rtp_session->session), "ice_verify_message_integrity")) {
+		ice->verify_integrity = 1;
 	}
 
 	ice->addr = !provisional && (preserve_dtls_restart || preserve_ice_tuple) ? preserved_addr : new_addr;
