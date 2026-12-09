@@ -435,8 +435,8 @@
   <!-- Helps with WebRTC Audio -->
 
   <!-- Require valid MESSAGE-INTEGRITY on inbound ICE (STUN) connectivity checks; unverified checks are
-       dropped. Default off. Uncomment and change Z- prefix to X- to enable. -->
-  <!--<Z-PRE-PROCESS cmd="set" data="ice_verify_message_integrity=true"/>-->
+       dropped. Default on. Uncomment and change Z- prefix to X- to disable. -->
+  <!--<Z-PRE-PROCESS cmd="set" data="ice_verify_message_integrity=false"/>-->
 
   <!-- Stock Video Avatars -->
   <X-PRE-PROCESS cmd="set" data="video_mute_png=$${images_dir}/default-mute.png"/>

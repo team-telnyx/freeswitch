@@ -10549,7 +10549,8 @@ SWITCH_DECLARE(switch_status_t) switch_rtp_activate_ice(switch_rtp_t *rtp_sessio
 		ice->rpass = switch_core_strdup(rtp_session->pool, rpassword);
 	}
 
-	if ((type & ICE_VANILLA) && switch_channel_var_true(switch_core_session_get_channel(rtp_session->session), "ice_verify_message_integrity")) {
+	/* On unless the channel sets ice_verify_message_integrity to false. */
+	if ((type & ICE_VANILLA) && !switch_channel_var_false(switch_core_session_get_channel(rtp_session->session), "ice_verify_message_integrity")) {
 		ice->verify_integrity = 1;
 	}
 

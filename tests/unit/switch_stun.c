@@ -426,6 +426,211 @@ static switch_bool_t setup_controlling_lock_unlisted_restart(switch_bool_t enabl
 		IPR_RTP, ICE_VANILLA, *params) == SWITCH_STATUS_SUCCESS && switch_rtp_pvt_ice_restart_pending(rtp);
 }
 
+/* ICE MESSAGE-INTEGRITY: one session with separate RTP and RTCP, one listed remote candidate per
+   component, and an address that is not a candidate. Each has a bound socket to catch responses. */
+#define INTEGRITY_LOCAL_PORT 26700
+#define INTEGRITY_PEER_PORT 26702
+#define INTEGRITY_OTHER_PORT 26710
+
+typedef enum {
+	INTEGRITY_SIGNED,
+	INTEGRITY_WRONG_PASSWORD,
+	INTEGRITY_NO_INTEGRITY,
+	INTEGRITY_USERNAME_ONLY
+} integrity_request_t;
+
+static const char *integrity_request_name[] = { "signed", "wrong password", "no MESSAGE-INTEGRITY", "USERNAME only" };
+
+typedef struct {
+	switch_bool_t answered;
+	switch_bool_t nominated;
+	switch_port_t remote_port;
+	switch_port_t candidate_port;
+} integrity_outcome_t;
+
+static struct {
+	ice_t *params;
+	switch_socket_t *peer[2];
+	switch_socket_t *other[2];
+} integrity_fixture;
+
+static void cleanup_integrity_fixture(void)
+{
+	int i;
+
+	for (i = 0; i < 2; i++) {
+		if (integrity_fixture.peer[i]) {
+			switch_socket_close(integrity_fixture.peer[i]);
+			integrity_fixture.peer[i] = NULL;
+		}
+		if (integrity_fixture.other[i]) {
+			switch_socket_close(integrity_fixture.other[i]);
+			integrity_fixture.other[i] = NULL;
+		}
+	}
+	integrity_fixture.params = NULL;
+	cleanup_restart_fixture();
+}
+
+static switch_bool_t integrity_bind(switch_socket_t **sock, switch_port_t port, switch_memory_pool_t *pool)
+{
+	switch_sockaddr_t *addr;
+
+	return switch_sockaddr_info_get(&addr, rx_host, SWITCH_UNSPEC, port, 0, pool) == SWITCH_STATUS_SUCCESS &&
+		switch_socket_create(sock, AF_INET, SOCK_DGRAM, 0, pool) == SWITCH_STATUS_SUCCESS &&
+		switch_socket_bind(*sock, addr) == SWITCH_STATUS_SUCCESS &&
+		switch_socket_timeout_set(*sock, 10000) == SWITCH_STATUS_SUCCESS;
+}
+
+/* verify is the channel's ice_verify_message_integrity, or NULL to leave it unset. */
+static switch_bool_t setup_integrity(const char *verify, switch_core_media_ice_type_t type)
+{
+	switch_memory_pool_t *pool;
+	switch_channel_t *channel;
+	switch_rtp_flag_t flags[SWITCH_RTP_FLAG_INVALID] = { 0 };
+	switch_call_cause_t cause;
+	const char *err = NULL;
+	ice_t *params;
+	int i;
+
+	cleanup_integrity_fixture();
+	if (switch_ivr_originate(NULL, &restart_fixture.sessions[0], &cause, "null/+15553334444", 2,
+		NULL, NULL, NULL, NULL, NULL, SOF_NO_LIMITS, NULL, NULL) != SWITCH_STATUS_SUCCESS) return SWITCH_FALSE;
+	pool = switch_core_session_get_pool(restart_fixture.sessions[0]);
+	channel = switch_core_session_get_channel(restart_fixture.sessions[0]);
+	switch_core_memory_pool_set_data(pool, "__session", restart_fixture.sessions[0]);
+	if (verify) {
+		switch_channel_set_variable(channel, "ice_verify_message_integrity", verify);
+	}
+	for (i = 0; i < 2; i++) {
+		if (!integrity_bind(&integrity_fixture.peer[i], (switch_port_t)(INTEGRITY_PEER_PORT + i), pool) ||
+			!integrity_bind(&integrity_fixture.other[i], (switch_port_t)(INTEGRITY_OTHER_PORT + i), pool)) return SWITCH_FALSE;
+	}
+	flags[SWITCH_RTP_FLAG_NOBLOCK] = 1;
+	restart_fixture.rtp[0] = switch_rtp_new(rx_host, INTEGRITY_LOCAL_PORT, rx_host, INTEGRITY_PEER_PORT, TEST_PT, 160, 20000,
+		flags, NULL, &err, pool);
+	if (!restart_fixture.rtp[0] ||
+		switch_rtp_activate_rtcp(restart_fixture.rtp[0], 5000, INTEGRITY_PEER_PORT + 1, SWITCH_FALSE) != SWITCH_STATUS_SUCCESS) {
+		return SWITCH_FALSE;
+	}
+	params = integrity_fixture.params = switch_core_alloc(pool, sizeof(*params));
+	for (i = IPR_RTP; i <= IPR_RTCP; i++) {
+		params->cand_idx[i] = 1;
+		params->cands[0][i].component_id = i + 1;
+		params->cands[0][i].ready = 1;
+		params->cands[0][i].transport = "udp";
+		params->cands[0][i].con_addr = switch_core_strdup(pool, rx_host);
+		params->cands[0][i].con_port = (switch_port_t)(INTEGRITY_PEER_PORT + i);
+		params->cands[0][i].priority = 0x6e0001ff;
+		params->cands[0][i].cand_type = "host";
+		if (switch_rtp_activate_ice(restart_fixture.rtp[0], "remote", "local", "local-password", "remote-password",
+			(ice_proto_t)i, type, params) != SWITCH_STATUS_SUCCESS) return SWITCH_FALSE;
+	}
+	return SWITCH_TRUE;
+}
+
+/* A Binding Request carrying the USERNAME the session expects ("local:remote"). */
+static switch_size_t build_integrity_request(uint8_t *buf, switch_size_t buflen, integrity_request_t kind)
+{
+	switch_stun_packet_t *packet;
+
+	switch (kind) {
+	case INTEGRITY_SIGNED:
+		return build_authenticated_request(buf, buflen, "local:remote", "local-password", SWITCH_TRUE);
+	case INTEGRITY_WRONG_PASSWORD:
+		return build_authenticated_request(buf, buflen, "local:remote", "wrong-password", SWITCH_TRUE);
+	default:
+		break;
+	}
+	memset(buf, 0, buflen);
+	packet = switch_stun_packet_build_header(SWITCH_STUN_BINDING_REQUEST, NULL, buf);
+	if (kind == INTEGRITY_NO_INTEGRITY) {
+		switch_stun_packet_attribute_add_priority(packet, 0x6e0001ff);
+	}
+	switch_stun_packet_attribute_add_username(packet, "local:remote", (uint16_t)strlen("local:remote"));
+	if (kind == INTEGRITY_NO_INTEGRITY) {
+		switch_stun_packet_attribute_add_use_candidate(packet);
+		switch_stun_packet_attribute_add_fingerprint(packet);
+	}
+	return switch_stun_packet_length(packet);
+}
+
+/* Whether a Binding success or error response to request arrives on sock within 200 ms. */
+static switch_bool_t integrity_answered(switch_socket_t *sock, const uint8_t *request, switch_memory_pool_t *pool)
+{
+	uint8_t wire[512];
+	switch_size_t len;
+	switch_sockaddr_t *from;
+	switch_time_t deadline = switch_micro_time_now() + 200000;
+	uint16_t type;
+
+	if (switch_sockaddr_info_get(&from, rx_host, SWITCH_UNSPEC, 0, 0, pool) != SWITCH_STATUS_SUCCESS) return SWITCH_TRUE;
+	do {
+		len = sizeof(wire);
+		if (switch_socket_recvfrom(from, sock, 0, (char *)wire, &len) != SWITCH_STATUS_SUCCESS || len < 20) continue;
+		type = (uint16_t)((wire[0] << 8) | wire[1]);
+		if ((type == SWITCH_STUN_BINDING_RESPONSE || type == SWITCH_STUN_BINDING_ERROR_RESPONSE) &&
+			!memcmp(wire + 8, request + 8, 12)) return SWITCH_TRUE;
+	} while (switch_micro_time_now() < deadline);
+	return SWITCH_FALSE;
+}
+
+/* Deliver one request to the component as if it came from the listed candidate or from the other address. */
+static switch_bool_t integrity_send(ice_proto_t proto, switch_bool_t from_candidate, integrity_request_t kind,
+	integrity_outcome_t *out)
+{
+	uint8_t request[512];
+	switch_size_t len;
+	switch_rtp_pvt_transport_snapshot_t snapshot;
+	switch_port_t port = (switch_port_t)((from_candidate ? INTEGRITY_PEER_PORT : INTEGRITY_OTHER_PORT) + proto);
+	switch_socket_t *sock = from_candidate ? integrity_fixture.peer[proto] : integrity_fixture.other[proto];
+
+	len = build_integrity_request(request, sizeof(request), kind);
+	if (switch_rtp_pvt_handle_ice_from(restart_fixture.rtp[0], proto, rx_host, port, request, len) != SWITCH_STATUS_SUCCESS ||
+		switch_rtp_pvt_get_transport_snapshot(restart_fixture.rtp[0], proto, &snapshot) != SWITCH_STATUS_SUCCESS) {
+		return SWITCH_FALSE;
+	}
+	out->answered = integrity_answered(sock, request, switch_core_session_get_pool(restart_fixture.sessions[0]));
+	out->nominated = snapshot.ice_rready;
+	out->remote_port = proto == IPR_RTP ? snapshot.rtp_remote_port : snapshot.rtcp_remote_port;
+	out->candidate_port = integrity_fixture.params->cands[0][proto].con_port;
+	return SWITCH_TRUE;
+}
+
+/* Every unauthenticated variant, from the listed candidate and from elsewhere: no response, no
+   nomination, and the media and candidate addresses stay on the listed candidate. Returns NULL,
+   or a description of the first case that breaks that. */
+static const char *integrity_drop_failure(ice_proto_t proto, switch_bool_t established)
+{
+	static char what[200];
+	integrity_outcome_t out;
+	const char *broken;
+	int kind, from_candidate;
+
+	for (kind = INTEGRITY_WRONG_PASSWORD; kind <= INTEGRITY_USERNAME_ONLY; kind++) {
+		for (from_candidate = 1; from_candidate >= 0; from_candidate--) {
+			if (!integrity_send(proto, from_candidate, (integrity_request_t)kind, &out)) {
+				broken = "not delivered";
+			} else if (out.answered) {
+				broken = "answered";
+			} else if (!established && out.nominated) {
+				broken = "nominated";
+			} else if (out.remote_port != INTEGRITY_PEER_PORT + proto) {
+				broken = "moved the media destination";
+			} else if (out.candidate_port != INTEGRITY_PEER_PORT + proto) {
+				broken = "rewrote the candidate";
+			} else {
+				continue;
+			}
+			switch_snprintf(what, sizeof(what), "%s %s request from %s%s: %s", proto == IPR_RTP ? "RTP" : "RTCP",
+				integrity_request_name[kind], from_candidate ? "the candidate" : "another address",
+				established ? " after nomination" : "", broken);
+			return what;
+		}
+	}
+	return NULL;
+}
+
 static void fsctl_debug(switch_core_session_t *session) 
 {
 		switch_stream_handle_t stream = { 0 };
@@ -1595,6 +1800,92 @@ FST_TEARDOWN_END()
 			fst_check(!!(snapshot.ice_type & ICE_CONTROLLED) == !mode);
 			cleanup_restart_fixture();
 		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_ice_integrity_default_drops_unauthenticated_checks)
+	{
+		integrity_outcome_t out;
+		const char *failure;
+		int proto;
+
+		fst_requires(setup_integrity(NULL, ICE_VANILLA | ICE_CONTROLLED));
+		for (proto = IPR_RTP; proto <= IPR_RTCP; proto++) {
+			failure = integrity_drop_failure((ice_proto_t)proto, SWITCH_FALSE);
+			fst_xcheck(!failure, failure);
+			fst_requires(integrity_send((ice_proto_t)proto, SWITCH_TRUE, INTEGRITY_SIGNED, &out));
+			fst_xcheck(out.answered, proto == IPR_RTP ? "RTP signed check answered" : "RTCP signed check answered");
+			fst_xcheck(out.nominated, proto == IPR_RTP ? "RTP signed check nominates" : "RTCP signed check nominates");
+			failure = integrity_drop_failure((ice_proto_t)proto, SWITCH_TRUE);
+			fst_xcheck(!failure, failure);
+		}
+		cleanup_integrity_fixture();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_ice_integrity_ice_lite_drops_unauthenticated_checks)
+	{
+		integrity_outcome_t out;
+		const char *failure;
+
+		fst_requires(setup_integrity(NULL, ICE_VANILLA | ICE_CONTROLLED | ICE_LITE));
+		failure = integrity_drop_failure(IPR_RTP, SWITCH_FALSE);
+		fst_xcheck(!failure, failure);
+		fst_requires(integrity_send(IPR_RTP, SWITCH_TRUE, INTEGRITY_SIGNED, &out));
+		fst_check(out.answered);
+		fst_check(out.nominated);
+		failure = integrity_drop_failure(IPR_RTP, SWITCH_TRUE);
+		fst_xcheck(!failure, failure);
+		cleanup_integrity_fixture();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_ice_integrity_controlling_drops_unauthenticated_checks)
+	{
+		integrity_outcome_t out;
+		const char *failure;
+		int proto;
+
+		fst_requires(setup_integrity(NULL, ICE_VANILLA));
+		for (proto = IPR_RTP; proto <= IPR_RTCP; proto++) {
+			failure = integrity_drop_failure((ice_proto_t)proto, SWITCH_FALSE);
+			fst_xcheck(!failure, failure);
+			fst_requires(integrity_send((ice_proto_t)proto, SWITCH_TRUE, INTEGRITY_SIGNED, &out));
+			fst_xcheck(out.answered, proto == IPR_RTP ? "RTP signed check answered" : "RTCP signed check answered");
+		}
+		cleanup_integrity_fixture();
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_ice_integrity_dtls_drops_unauthenticated_checks)
+	{
+		integrity_outcome_t out;
+		const char *failure;
+		int ready;
+
+		/* During the DTLS handshake, then with DTLS READY. */
+		for (ready = 0; ready < 2; ready++) {
+			fst_requires(setup_integrity(NULL, ICE_VANILLA | ICE_CONTROLLED));
+			fst_requires(controlling_lock_dtls_pair(ready ? SWITCH_TRUE : SWITCH_FALSE));
+			failure = integrity_drop_failure(IPR_RTP, SWITCH_FALSE);
+			fst_xcheck(!failure, failure);
+			fst_requires(integrity_send(IPR_RTP, SWITCH_TRUE, INTEGRITY_SIGNED, &out));
+			fst_xcheck(out.answered, ready ? "signed check answered with DTLS READY" : "signed check answered during the DTLS handshake");
+			failure = integrity_drop_failure(IPR_RTP, SWITCH_TRUE);
+			fst_xcheck(!failure, failure);
+			cleanup_integrity_fixture();
+		}
+	}
+	FST_TEST_END()
+
+	FST_TEST_BEGIN(test_ice_integrity_opt_out_answers_unsigned_checks)
+	{
+		integrity_outcome_t out;
+
+		fst_requires(setup_integrity("false", ICE_VANILLA | ICE_CONTROLLED));
+		fst_requires(integrity_send(IPR_RTP, SWITCH_TRUE, INTEGRITY_WRONG_PASSWORD, &out));
+		fst_check(out.answered);
+		cleanup_integrity_fixture();
 	}
 	FST_TEST_END()
 
