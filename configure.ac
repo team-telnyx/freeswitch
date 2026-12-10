@@ -204,6 +204,13 @@ AC_ARG_WITH([crashpad-out],
 	[AS_HELP_STRING([--with-crashpad-out=DIR], [Path to the Crashpad ninja output dir (default: $CRASHPAD_ROOT/out/Default)])], [CRASHPAD_OUT="$withval"], [CRASHPAD_OUT="$CRASHPAD_ROOT/out/Default"])
 AC_SUBST(CRASHPAD_OUT)
 
+for crashpad_dir in "$CRASHPAD_ROOT" "$CRASHPAD_OUT"; do
+	case "$crashpad_dir" in
+		/*) ;;
+		*) AC_MSG_ERROR([--with-crashpad-root and --with-crashpad-out need an absolute path, got: $crashpad_dir]) ;;
+	esac
+done
+
 AC_ARG_WITH([cachedir],
 	[AS_HELP_STRING([--with-cachedir=DIR], [Put cache files into this location (default: $prefix/cache)])], [cachedir="$withval"], [cachedir="${default_cachedir}"])
 AC_SUBST(cachedir)
