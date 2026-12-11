@@ -207,6 +207,8 @@ AC_SUBST(CRASHPAD_OUT)
 for crashpad_dir in "$CRASHPAD_ROOT" "$CRASHPAD_OUT"; do
 	case "$crashpad_dir" in
 		/*) ;;
+		no) AC_MSG_ERROR([mod_crashpad needs Crashpad: leave mod_crashpad out of modules.conf instead of --without-crashpad-*]) ;;
+		yes) AC_MSG_ERROR([--with-crashpad-root and --with-crashpad-out need a directory: --with-crashpad-root=DIR]) ;;
 		*) AC_MSG_ERROR([--with-crashpad-root and --with-crashpad-out need an absolute path, got: $crashpad_dir]) ;;
 	esac
 done
