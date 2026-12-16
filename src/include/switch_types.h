@@ -932,6 +932,9 @@ typedef enum {
 
 	  This flag will do nothing when an inbound packet contains the mark bit.
 
+	  The RTP stack no longer flushes on an inbound mark bit, so this flag has no effect.
+	  It is kept so that configurations setting it still parse.
+
 	 */
 
 

@@ -43,8 +43,31 @@
     #define ISNAN(x) (!!(_isnan(x)))
     #define ISINF(x) (isinf(x))
 #else
-    #define ISNAN(x) (isnan(x))
-    #define ISINF(x) (isinf(x))
+    #include <stdint.h>
+
+    /* Checked on the bit pattern: the module is built with -ffast-math,
+     * under which isnan() and isinf() may be folded to false. A NaN
+     * amplitude that gets past them turns the amplitude moving average
+     * into NaN, and no amplitude or amplitude+frequency detection fires
+     * after that. */
+    static inline int avmd_isnan(double x)
+    {
+        uint64_t u;
+
+        memcpy(&u, &x, sizeof(u));
+        return (u & 0x7ff0000000000000ULL) == 0x7ff0000000000000ULL && (u & 0x000fffffffffffffULL) != 0;
+    }
+
+    static inline int avmd_isinf(double x)
+    {
+        uint64_t u;
+
+        memcpy(&u, &x, sizeof(u));
+        return (u & 0x7fffffffffffffffULL) == 0x7ff0000000000000ULL;
+    }
+
+    #define ISNAN(x) (avmd_isnan(x))
+    #define ISINF(x) (avmd_isinf(x))
 #endif
 
 #include "avmd_buffer.h"

@@ -187,6 +187,7 @@ typedef enum {
 #define SWITCH_AMRWB_SID_FRAME_TYPE 9
 #define SWITCH_AMRWB_SID_FRAME_SIZE 6
 #define SWITCH_AMRWB_SPEECH_LOST_TOC ((14 << 3) | (1 << 2))
+#define SWITCH_AMRWB_NO_DATA_TOC ((15 << 3) | (1 << 2))
 #define SWITCH_AMRWB_CMR_NONE 15
 
 #define SWITCH_AMRWB_OUT_MAX_SIZE 62
@@ -242,6 +243,8 @@ struct amrwb_context {
 	/* RTP timestamp right after the frames of the last decoded payload */
 	uint32_t next_ts;
 	switch_bool_t next_ts_valid;
+	/* the last frame decoded was a SID (no speech frame since): the far end is in DTX */
+	switch_bool_t in_dtx;
 	/* destroyed, kept on the codec for its re-init (switch_core_codec_reset) */
 	switch_bool_t destroyed;
 	struct amrwb_framing {
@@ -1269,6 +1272,19 @@ static switch_status_t switch_amrwb_decode(switch_codec_t *codec,
 	context->decoded_sid_pcm_len = 0;
 	switch_mutex_unlock(context->decoded_sid_mutex);
 
+	/* an empty slot between the far end's SIDs (SWITCH_CODEC_FLAG_NATIVE_DTX): the decoder continues the comfort noise
+	 * of the last SID (NO_DATA, TS 26.193). Without a SID since the last speech frame it is a gap, not DTX: no audio */
+	if (flag && (*flag & SFF_CNG) && !encoded_data_len) {
+		if (!context->in_dtx) {
+			*decoded_data_len = 0;
+			return SWITCH_STATUS_BREAK;
+		}
+		frames[0][0] = SWITCH_AMRWB_NO_DATA_TOC;
+		D_IF_decode(context->decoder_state, frames[0], (int16_t *) decoded_data, 0);
+		*decoded_data_len = frame_bytes;
+		return SWITCH_STATUS_SUCCESS;
+	}
+
 	/* a packet the jitter buffer lost (the payload that comes with it is not the lost one), or no
 	 * payload: a lost frame, which the decoder conceals and mutes step by step. Repeating the last
 	 * frame instead measured worse on speech: it updates the decoder's predictors twice */
@@ -1327,6 +1343,12 @@ static switch_status_t switch_amrwb_decode(switch_codec_t *codec,
 		 * keeps the DTX state as it is (bfi would make it NO_DATA, which the decoder takes as DTX) */
 		D_IF_decode(context->decoder_state, (frame_type <= SWITCH_AMRWB_SID_FRAME_TYPE && !(frames[f][0] & 0x04)) ? lost_frame : frames[f],
 					(int16_t *) ((uint8_t *) decoded_data + (f - skip) * frame_bytes), 0);
+		/* SPEECH_LOST and NO_DATA leave it as it is, and so does a Q=0 speech frame (decoded as SPEECH_LOST) */
+		if (frame_type == SWITCH_AMRWB_SID_FRAME_TYPE) {
+			context->in_dtx = (frames[f][0] & 0x04) ? SWITCH_TRUE : context->in_dtx;
+		} else if (frame_type < SWITCH_AMRWB_SID_FRAME_TYPE && (frames[f][0] & 0x04)) {
+			context->in_dtx = SWITCH_FALSE;
+		}
 	}
 	*decoded_data_len = (n - skip) * frame_bytes;
 
@@ -1406,6 +1428,10 @@ static switch_status_t switch_amrwb_control(switch_codec_t *codec,
 				amrwb_sent(context, *(uint32_t *) cmd_arg, !strcasecmp(command, "sent_kept"));
 			} else if (!zstr(command) && !strcasecmp(command, "unsent")) {
 				amrwb_unsent(context);
+			} else if (!zstr(command) && !strcasecmp(command, "in_dtx") && rtype && ret_data) {
+				/* whether an empty slot decodes as comfort noise (SWITCH_CODEC_FLAG_NATIVE_DTX), without decoding one */
+				*rtype = SCCT_STRING;
+				*ret_data = (void *) (context->in_dtx ? "true" : "false");
 			} else if (!zstr(command) && !strcasecmp(command, "fmtp_changes_framing") && rtype && ret_data) {
 				struct amrwb_framing framing;
 
