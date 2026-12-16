@@ -483,6 +483,18 @@ SWITCH_DECLARE(switch_port_t) switch_rtp_get_eff_remote_port(switch_rtp_t *rtp_s
 SWITCH_DECLARE(switch_port_t) switch_rtcp_get_remote_port(switch_rtp_t *rtp_session);
 SWITCH_DECLARE(void) switch_rtp_reset_media_timer(switch_rtp_t *rtp_session);
 SWITCH_DECLARE(void) switch_rtp_set_max_missed_packets(switch_rtp_t *rtp_session, uint32_t max);
+/*!
+  \brief Set how long the socket has to stay backed up before the autoflush catch-up reads ahead of the timer
+  \param rtp_session the RTP session
+  \param ms the backlog time in milliseconds; 0 restores the default of 10 packet intervals
+*/
+SWITCH_DECLARE(void) switch_rtp_set_autoflush_catchup(switch_rtp_t *rtp_session, uint32_t ms);
+/*!
+  \brief Get the autoflush catch-up set with switch_rtp_set_autoflush_catchup
+  \param rtp_session the RTP session
+  \return the backlog time in milliseconds; 0 when the default of 10 packet intervals applies
+*/
+SWITCH_DECLARE(uint32_t) switch_rtp_get_autoflush_catchup(switch_rtp_t *rtp_session);
 SWITCH_DECLARE(void) switch_rtp_set_media_timeout(switch_rtp_t *rtp_session, uint32_t ms);
 
 SWITCH_DECLARE(switch_status_t) switch_rtp_udptl_mode(switch_rtp_t *rtp_session);

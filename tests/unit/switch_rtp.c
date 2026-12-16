@@ -263,6 +263,138 @@ static switch_bool_t media_marked_pair_case(int timed, int autoflush, int ignore
 	} while (0)
 
 /*
+ * A sender that sends three frames at once, then one frame per tick, then pauses for two ticks (a WebRTC leg that
+ * bunches its packets). Each timer tick delivers that tick's frames, so a read that skips the timer gets no new frame.
+ * During the bridge's autoflush the early frames sit in the socket. With the default catch-up, the hot socket is
+ * caught up after 10 ticks: frames are read ahead of the timer, and the pause comes out as CNG fills, which a leg
+ * that writes its fills sends on top (more frames than real time). With a catch-up longer than the
+ * backlog lasts, the early frames stay queued and cover the pause. Returns the number of CNG frames read before
+ * all 18 frames came out in order; -1 on a setup or order error.
+ */
+static switch_timer_interface_t burst_timer_interface;
+static switch_timer_interface_t *burst_original_interface;
+static int burst_tick;
+static switch_bool_t burst_send_ok;
+
+static void media_burst_send(uint16_t seq)
+{
+	uint8_t packet[172];
+
+	media_audio_packet(packet, seq, 16000 + seq * 160, seq == 1);
+	if (!send_udp_packet(media_fd, media_port, packet, sizeof(packet))) burst_send_ok = SWITCH_FALSE;
+}
+
+static switch_status_t media_burst_next(switch_timer_t *timer)
+{
+	/* Tick 0 had frames 1-3; ticks 1-12 bring 4-15, ticks 13-14 nothing, ticks 15-17 bring 16-18. */
+	int tick = ++burst_tick;
+
+	if (tick <= 12) media_burst_send((uint16_t)(tick + 3));
+	else if (tick >= 15 && tick <= 17) media_burst_send((uint16_t)(tick + 1));
+	return burst_original_interface->timer_next(timer);
+}
+
+static int media_early_burst_case(uint32_t catchup_ms, const char **why)
+{
+	switch_timer_t *timer = NULL;
+	switch_frame_t frame = {0};
+	uint16_t seq, expect = 1;
+	int cng = 0, reads, ret = -1;
+
+	*why = "setup";
+	burst_tick = 0;
+	burst_send_ok = SWITCH_TRUE;
+	if (!media_open(1)) goto done;
+	/* As during a bridge, where autoflush is on by default. */
+	switch_rtp_set_flag(media_rtp, SWITCH_RTP_FLAG_STICKY_FLUSH);
+	if (catchup_ms) switch_rtp_set_autoflush_catchup(media_rtp, catchup_ms);
+	if (!(timer = switch_rtp_get_media_timer(media_rtp))) goto done;
+	burst_original_interface = timer->timer_interface;
+	burst_timer_interface = *burst_original_interface;
+	burst_timer_interface.timer_next = media_burst_next;
+
+	for (seq = 1; seq <= 3; seq++) media_burst_send(seq);
+	if (!burst_send_ok || !media_ready()) goto done;
+	timer->timer_interface = &burst_timer_interface;
+
+	for (reads = 0; expect <= 18 && reads < 40; reads++) {
+		*why = "read failed";
+		if (media_read(&frame, SWITCH_IO_FLAG_NONE) != SWITCH_STATUS_SUCCESS || !burst_send_ok) goto done;
+		if (switch_test_flag(&frame, SFF_CNG)) {
+			cng++;
+			continue;
+		}
+		*why = "frames out of order";
+		if (frame.seq != expect++) goto done;
+	}
+
+	*why = "frames missing";
+	if (expect != 19) goto done;
+	*why = NULL;
+	ret = cng;
+ done:
+	if (timer && burst_original_interface) timer->timer_interface = burst_original_interface;
+	media_cleanup();
+	return ret;
+}
+
+/*
+ * Bridge a media session with autoflush on and return the autoflush catch-up its audio RTP session got, or -1 on a
+ * setup error. catchup is the rtp_autoflush_catchup_ms channel variable (NULL leaves it unset).
+ */
+static int64_t bridge_autoflush_catchup_case(const char *catchup)
+{
+	switch_core_session_t *session = NULL;
+	switch_channel_t *channel;
+	switch_call_cause_t cause;
+	switch_media_handle_t *media_handle;
+	switch_core_media_params_t *mparams;
+	switch_core_session_message_t msg = { 0 };
+	switch_rtp_t *audio_rtp;
+	const char *r_sdp;
+	uint8_t p = 0;
+	int64_t ret = -1;
+	uint32_t sessions = switch_core_session_count();
+	int wait;
+
+	if (switch_ivr_originate(NULL, &session, &cause, "null/+15553334444", 2, NULL, NULL, NULL, NULL, NULL, SOF_NONE,
+		NULL, NULL) != SWITCH_STATUS_SUCCESS || !session) goto done;
+	channel = switch_core_session_get_channel(session);
+	mparams = switch_core_session_alloc(session, sizeof(switch_core_media_params_t));
+	mparams->num_codecs = 1;
+	mparams->inbound_codec_string = switch_core_session_strdup(session, "PCMU");
+	mparams->outbound_codec_string = switch_core_session_strdup(session, "PCMU");
+	mparams->rtpip = switch_core_session_strdup(session, rx_host);
+	if (switch_media_handle_create(&media_handle, session, mparams) != SWITCH_STATUS_SUCCESS) goto done;
+
+	switch_channel_set_variable(channel, "absolute_codec_string", "PCMU");
+	switch_channel_set_variable(channel, "rtp_autoflush_during_bridge", "true");
+	if (catchup) switch_channel_set_variable(channel, "rtp_autoflush_catchup_ms", catchup);
+	r_sdp = switch_core_session_sprintf(session,
+		"v=0\r\no=peer 1 1 IN IP4 %s\r\ns=-\r\nc=IN IP4 %s\r\nt=0 0\r\nm=audio 11124 RTP/AVP 0\r\na=rtpmap:0 PCMU/8000\r\n",
+		tx_host, tx_host);
+	switch_core_media_prepare_codecs(session, SWITCH_FALSE);
+	if (!switch_core_media_negotiate_sdp(session, r_sdp, &p, SDP_OFFER) ||
+		switch_core_media_choose_ports(session, SWITCH_TRUE, SWITCH_FALSE) != SWITCH_STATUS_SUCCESS ||
+		switch_core_media_activate_rtp(session) != SWITCH_STATUS_SUCCESS) goto done;
+	if (!(audio_rtp = switch_core_media_get_rtp_session(session, SWITCH_MEDIA_TYPE_AUDIO))) goto done;
+
+	msg.message_id = SWITCH_MESSAGE_INDICATE_BRIDGE;
+	msg.from = __FILE__;
+	switch_core_media_receive_message(session, &msg);
+	if (!switch_rtp_test_flag(audio_rtp, SWITCH_RTP_FLAG_STICKY_FLUSH)) goto done;
+	ret = switch_rtp_get_autoflush_catchup(audio_rtp);
+ done:
+	if (session) {
+		switch_channel_hangup(switch_core_session_get_channel(session), SWITCH_CAUSE_NORMAL_CLEARING);
+		switch_core_session_rwunlock(session);
+	}
+	/* The session's RTP port stays bound until it is destroyed; the next test may want it. */
+	for (wait = 0; wait < 200 && switch_core_session_count() > sessions; wait++) switch_yield(10000);
+	return ret;
+}
+
+/*
  * A frame one timer tick late: the timed read before it found nothing and returned CNG for its slot. The frame still
  * has to come out of the next read (a sender that sends frames in pairs is often one tick late).
  */
@@ -2352,6 +2484,38 @@ FST_TEARDOWN_END()
 	FST_TEST_BEGIN(test_marked_pair_after_dtx_gap_keeps_both_frames)
 	{
 		MARKED_PAIR_CASES(0);
+	}
+	FST_TEST_END()
+	FST_TEST_BEGIN(test_autoflush_catchup_keeps_early_frames_for_the_next_gap)
+	{
+		const char *why = NULL;
+		int cng = media_early_burst_case(1000, &why);
+		char msg[128];
+
+		switch_snprintf(msg, sizeof(msg), "1000 ms catch-up: %d CNG frames (%s)", cng, why ? why : "ok");
+		fst_xcheck(cng == 0, msg);
+	}
+	FST_TEST_END()
+	FST_TEST_BEGIN(test_bridge_applies_rtp_autoflush_catchup_ms)
+	{
+		int64_t set = bridge_autoflush_catchup_case("2000");
+		int64_t unset = bridge_autoflush_catchup_case(NULL);
+		int64_t bad = bridge_autoflush_catchup_case("lots");
+
+		fst_xcheck(set == 2000, "rtp_autoflush_catchup_ms=2000 reaches the RTP session at bridge");
+		fst_xcheck(unset == 0, "no variable keeps the default catch-up");
+		fst_xcheck(bad == 0, "a non-numeric value keeps the default catch-up");
+	}
+	FST_TEST_END()
+	FST_TEST_BEGIN(test_autoflush_default_catchup_is_unchanged)
+	{
+		const char *why = NULL;
+		int cng = media_early_burst_case(0, &why);
+		char msg[128];
+
+		/* Some early frames are read ahead of the timer, so the pause is not covered. */
+		switch_snprintf(msg, sizeof(msg), "default catch-up: %d CNG frames (%s)", cng, why ? why : "ok");
+		fst_xcheck(cng > 0, msg);
 	}
 	FST_TEST_END()
 	FST_TEST_BEGIN(test_session_with_rtp)
