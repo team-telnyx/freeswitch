@@ -637,6 +637,7 @@ struct switch_rtp {
 
 	uint32_t hot_hits;
 	uint32_t sync_packets;
+	uint32_t autoflush_catchup_ms;
 	int rtcp_interval;
 	int rtcp_sent_packets;
 	switch_bool_t rtcp_fresh_frame;
@@ -7125,6 +7126,37 @@ SWITCH_DECLARE(void) switch_rtp_set_max_missed_packets(switch_rtp_t *rtp_session
 	rtp_session->max_missed_packets = max;
 }
 
+SWITCH_DECLARE(void) switch_rtp_set_autoflush_catchup(switch_rtp_t *rtp_session, uint32_t ms)
+{
+	if (!rtp_session) {
+		return;
+	}
+
+	rtp_session->autoflush_catchup_ms = ms;
+}
+
+SWITCH_DECLARE(uint32_t) switch_rtp_get_autoflush_catchup(switch_rtp_t *rtp_session)
+{
+	return rtp_session ? rtp_session->autoflush_catchup_ms : 0;
+}
+
+/* Packet intervals the socket has to stay backed up before the autoflush catch-up reads ahead of the timer. */
+static uint32_t autoflush_catchup_ticks(switch_rtp_t *rtp_session)
+{
+	uint32_t interval_ms, ticks;
+
+	if (!rtp_session->autoflush_catchup_ms || !rtp_session->ms_per_packet) {
+		return 10;
+	}
+
+	interval_ms = rtp_session->flags[SWITCH_RTP_FLAG_USE_MILLISECONDS_PER_PACKET] ?
+		rtp_session->ms_per_packet : rtp_session->ms_per_packet / 1000;
+	ticks = interval_ms ? rtp_session->autoflush_catchup_ms / interval_ms : 0;
+
+	/* the hot socket counts from the second backed-up read */
+	return ticks < 2 ? 2 : ticks;
+}
+
 SWITCH_DECLARE(void) switch_rtp_reset_jb(switch_rtp_t *rtp_session)
 {
 	if (switch_rtp_ready(rtp_session)) {
@@ -13554,7 +13586,7 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 
 			if (rtp_session->flags[SWITCH_RTP_FLAG_TEXT]) {
 				///NOOP
-			} else if (hot_socket && (rtp_session->hot_hits % 10) != 0) {
+			} else if (hot_socket && (rtp_session->hot_hits % autoflush_catchup_ticks(rtp_session)) != 0) {
 				switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(rtp_session->session), SWITCH_LOG_DEBUG10, "%s timer while HOT\n", rtp_session_name(rtp_session));
 				switch_core_timer_next(&rtp_session->timer);
 			} else if (hot_socket) {

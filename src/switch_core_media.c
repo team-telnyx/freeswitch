@@ -19987,6 +19987,14 @@ SWITCH_DECLARE(switch_status_t) switch_core_media_receive_message(switch_core_se
 				}
 
 				if (ok) {
+					int catchup_ms = 0;
+
+					/* how long a backlog may last before autoflush catches up; a sender that sends a few frames
+					 * early and then pauses evens out on its own, and catching it up makes the pause a fill */
+					if ((val = switch_channel_get_variable(session->channel, "rtp_autoflush_catchup_ms"))) {
+						catchup_ms = atoi(val);
+					}
+					switch_rtp_set_autoflush_catchup(a_engine->rtp_session, catchup_ms > 0 ? (uint32_t)catchup_ms : 0);
 					rtp_flush_read_buffer(a_engine->rtp_session, SWITCH_RTP_FLUSH_STICK);
 					switch_channel_set_flag(session->channel, CF_AUTOFLUSH_DURING_BRIDGE);
 				} else {
