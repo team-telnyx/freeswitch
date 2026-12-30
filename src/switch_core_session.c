@@ -2657,6 +2657,8 @@ SWITCH_DECLARE(switch_core_session_t *) switch_core_session_request_uuid(switch_
 	switch_mutex_init(&session->resample_mutex, SWITCH_MUTEX_NESTED, session->pool);
 	switch_mutex_init(&session->codec_init_mutex, SWITCH_MUTEX_NESTED, session->pool);
 	switch_mutex_init(&session->codec_read_mutex, SWITCH_MUTEX_NESTED, session->pool);
+	if (switch_mutex_init(&session->record_epoch_mutex, SWITCH_MUTEX_NESTED, session->pool) != SWITCH_STATUS_SUCCESS)
+		session->record_epoch_mutex = NULL;
 	switch_mutex_init(&session->codec_write_mutex, SWITCH_MUTEX_NESTED, session->pool);
 	switch_mutex_init(&session->frame_read_mutex, SWITCH_MUTEX_NESTED, session->pool);
 	switch_mutex_init(&session->fork_read_frame_mutex, SWITCH_MUTEX_NESTED, session->pool);

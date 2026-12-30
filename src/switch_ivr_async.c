@@ -1179,7 +1179,186 @@ struct record_rate_boundary {
  * included.  RECORD_STOP_WRITE_ON_ERROR still gives up on the first failure. */
 #define RECORD_WRITE_ERROR_GRACE_MS 1000
 
+/* Track 20 ms intervals across the existing recorder queue. A blank is
+ * provisional until the same stream catches up without advancing the timer. */
+/* Allow 20 missing reads and 20 groups of 11 reads for recovery.
+ * Keep this below 256: gap_span stores a distance in one byte. */
+#define RECORD_LOOKAHEAD 240
+#define RECORD_TRACK 1024
+enum record_slot { NORMAL_AUDIO, POSSIBLE_FILL, CONFIRMED_REPEAT, OPENING_WAIT };
+struct record_timing {
+	struct record_epoch epoch;
+	switch_atomic_t completed_batches;
+	unsigned opening_repeats, opening_steps;
+	switch_mutex_t *mutex;
+	uint32_t step, bytes, ssrc, ts, tick, count, first, oldest, blanks, skipped;
+	uint16_t seq;
+	int bypass;
+	unsigned char state[RECORD_TRACK];
+	unsigned char gap_span[RECORD_TRACK];
+};
+
+/* A forwarder may omit intervals before numbering packets. Downstream
+ * loss can then advance the sequence by fewer steps than the media clock.
+ * Allow only forward progress within the 400 ms gap window for a mismatch. */
+static uint32_t record_distance(uint32_t delta, uint32_t step, uint16_t packets)
+{
+	uint32_t frames = delta / step;
+	if (!frames || delta % step || frames > 500) return 0;
+	if (packets == frames || (packets && packets < frames && frames <= 21)) return frames;
+	return 0;
+}
+
+static void observe_interval(struct record_timing *t, switch_frame_t *f, uint32_t flags, uint32_t ts, uint32_t ss,
+							 uint16_t seq, uint32_t tick, int exclude)
+{
+	uint32_t i = t->count, delta = ts - t->ts, same_tick = tick == t->tick, j;
+	const int16_t *x = f->data;
+	if (t->bypass) return;
+	if (i == UINT32_MAX || i - t->first >= RECORD_TRACK || !tick ||
+		(i && ((tick - t->tick) % t->step || (tick - t->tick) / t->step > 500)) || (!ss && !(flags & SFF_CNG)) ||
+		f->channels != 1 || f->datalen != t->bytes / 2) {
+		t->bypass = 1;
+		return;
+	}
+	if (i && !same_tick) t->skipped += (tick - t->tick) / t->step - 1;
+	if (same_tick && t->skipped) {
+		t->skipped--;
+		same_tick = 0;
+	}
+	t->state[i % RECORD_TRACK] = NORMAL_AUDIO;
+	t->gap_span[i % RECORD_TRACK] = 0;
+	t->count++;
+	t->tick = tick;
+	if (exclude) {
+		/* Do not establish the recorded stream from a pre-start packet. */
+		t->state[i % RECORD_TRACK] = OPENING_WAIT;
+		if (same_tick) t->opening_repeats++;
+		return;
+	}
+	if (flags & SFF_CNG) {
+		if (t->ssrc || t->epoch.ready) {
+			for (j = 0; j < f->datalen / 2; j++)
+				if (x[j] != -1) {
+					t->bypass = 1;
+					return;
+				}
+			t->state[i % RECORD_TRACK] = t->ssrc ? POSSIBLE_FILL : OPENING_WAIT;
+			if (t->ssrc) t->blanks++;
+		}
+		return;
+	}
+	if (!(flags & SFF_RAW_RTP) || (flags & SFF_PLC)) {
+		t->bypass = 1;
+		return;
+	}
+	if (t->ssrc) {
+		uint32_t frames = record_distance(delta, t->step, (uint16_t)(seq - t->seq));
+		if (t->ssrc != ss || !frames) {
+			t->bypass = 1;
+			return;
+		}
+		if (t->oldest < t->first) t->oldest = t->first;
+		if (frames > 1) {
+			uint32_t missing = frames - 1;
+			/* Reserve the nearest pending blanks for this gap only. Earlier
+			 * blanks remain eligible for independent catch-up. */
+			for (j = i; missing && j > t->oldest && i - j < RECORD_LOOKAHEAD;) {
+				unsigned slot = --j % RECORD_TRACK;
+				if (t->state[slot] != POSSIBLE_FILL) continue;
+				t->state[slot] = NORMAL_AUDIO;
+				t->gap_span[slot] = (unsigned char)(i - j);
+				missing--;
+			}
+		}
+		/* A jump can also arrive on a catch-up read. */
+		if (same_tick && !t->blanks) {
+			while (t->oldest < i) {
+				j = t->oldest++;
+				if (i - j <= RECORD_LOOKAHEAD && t->state[j % RECORD_TRACK] == POSSIBLE_FILL) {
+					t->state[j % RECORD_TRACK] = CONFIRMED_REPEAT;
+					break;
+				}
+			}
+		}
+	}
+	t->seq = seq;
+	t->ssrc = ss;
+	t->ts = ts;
+	t->blanks = 0;
+}
+
+/* Consume the resolved prefix only. Verify both channels before omitting
+ * synthetic fill; on ambiguity or shutdown keep unresolved audio. */
+static switch_size_t record_prefix(struct record_timing *t, unsigned char *data, switch_size_t held,
+								   switch_size_t *used, int finish)
+{
+	switch_size_t out = 0;
+	*used = 0;
+	switch_mutex_lock(t->mutex);
+	while (!t->bypass && held - *used >= t->bytes && out + t->bytes <= SWITCH_RECOMMENDED_BUFFER_SIZE) {
+		uint32_t i = t->first, k;
+		unsigned char state = t->state[i % RECORD_TRACK];
+		const int16_t *x = (const int16_t *)(data + *used);
+		if (i >= t->count) {
+			t->bypass = 1;
+			break;
+		}
+		if (!finish && state == OPENING_WAIT && t->epoch.ready) break;
+		if (!finish && state == POSSIBLE_FILL && i >= t->oldest && t->count - i <= RECORD_LOOKAHEAD) break;
+		/* A retained blank can precede speech that arrived before the
+		 * actual loss. Rotate it to that gap, never past the held prefix.
+		 * Reservations nest (newest blank first); inner spans move with
+		 * their samples. No unresolved slot lies inside a reservation. */
+		while (t->gap_span[i % RECORD_TRACK] > 1) {
+			uint32_t span = t->gap_span[i % RECORD_TRACK];
+			unsigned char *start = data + *used;
+			if (held - *used < span * t->bytes) {
+				if (!finish) goto done;
+				break;
+			}
+			for (k = 0; k < t->bytes / 2; k += 2) {
+				if (x[k] != -1 || x[k + 1] != 0) {
+					t->bypass = 1;
+					goto done;
+				}
+			}
+			for (k = 1; k < span; k++) {
+				t->gap_span[(i + k - 1) % RECORD_TRACK] = t->gap_span[(i + k) % RECORD_TRACK];
+			}
+			t->gap_span[(i + span - 1) % RECORD_TRACK] = 0;
+			memmove(start, start + t->bytes, (span - 1) * t->bytes);
+			for (k = 0; k < t->bytes / 2; k += 2) {
+				int16_t *blank = (int16_t *)(start + (span - 1) * t->bytes);
+				blank[k] = -1;
+				blank[k + 1] = 0;
+			}
+		}
+		if (state == CONFIRMED_REPEAT) {
+			for (k = 0; k < t->bytes / 2; k += 2)
+				if (x[k] != -1 || x[k + 1] != 0) {
+					t->bypass = 1;
+					break;
+				}
+			if (t->bypass) break;
+		} else {
+			if (*used != out) memmove(data + out, data + *used, t->bytes);
+			out += t->bytes;
+		}
+		*used += t->bytes;
+		t->first++;
+	}
+done:
+	if (!*used && (t->bypass || finish)) {
+		if (held && !t->bypass) t->bypass = 1;
+		*used = out = held > SWITCH_RECOMMENDED_BUFFER_SIZE ? SWITCH_RECOMMENDED_BUFFER_SIZE : held;
+	}
+	switch_mutex_unlock(t->mutex);
+	return out;
+}
+
 struct record_helper {
+	struct record_timing *timing;
 	switch_media_bug_t *bug;                       /* protected by flag_mutex */
 	switch_memory_pool_t *helper_pool;
 	switch_core_session_t *recording_session;      /* protected by flag_mutex */
@@ -1579,6 +1758,7 @@ static void *SWITCH_THREAD_FUNC recording_thread(switch_thread_t *thread, void *
 	switch_core_session_t *session = switch_core_media_bug_get_session(bug);
 	switch_channel_t *channel = switch_core_session_get_channel(session);
 	struct record_helper *rh;
+	switch_size_t held = 0, used = 0;
 	switch_size_t bsize = SWITCH_RECOMMENDED_BUFFER_SIZE, samples = 0, inuse = 0, readlen = 0, bytes = 0;
 	struct record_rate_boundary boundary;
 	unsigned char *data;
@@ -1605,16 +1785,28 @@ static void *SWITCH_THREAD_FUNC recording_thread(switch_thread_t *thread, void *
 	channels = switch_core_media_bug_test_flag(bug, SMBF_STEREO) ? 2 : rh->read_impl.number_of_channels;
 	switch_mutex_unlock(rh->flag_mutex);
 
-	data = switch_core_alloc(rh->helper_pool, SWITCH_MAX_L16);
+	data = switch_core_alloc(rh->helper_pool,
+							 SWITCH_MAX_L16 + (rh->timing ? (RECORD_LOOKAHEAD + 1) * rh->timing->bytes : 0));
 
 	while(switch_test_flag(rh->fh, SWITCH_FILE_OPEN)) {
 		int thread_ready, needs_transfer;
+		int finish = 0;
+		if (used) {
+			held -= used;
+			if (held) memmove(data, data + used, held);
+			used = 0;
+		}
 
 		switch_mutex_lock(rh->flag_mutex);
 		thread_ready = rh->thread_ready;
 		needs_transfer = rh->thread_needs_transfer;
 		switch_mutex_unlock(rh->flag_mutex);
 
+		if (held && (needs_transfer || held >= rh->timing->bytes)) {
+			samples = record_prefix(rh->timing, data, held, &used, needs_transfer) / 2 / channels;
+			if (samples) goto write_audio;
+			if (used) continue;
+		}
 		if (needs_transfer) {
 			switch_core_session_t *target;
 			switch_media_bug_t *new_bug = NULL;
@@ -1673,6 +1865,11 @@ static void *SWITCH_THREAD_FUNC recording_thread(switch_thread_t *thread, void *
 		switch_mutex_lock(rh->buffer_mutex);
 		inuse = switch_buffer_inuse(rh->thread_buffer);
 
+		if (rh->timing && held && (!thread_ready || switch_channel_down_nosig(channel)) && !inuse) {
+			switch_mutex_unlock(rh->buffer_mutex);
+			finish = 1;
+			goto select_audio;
+		}
 		if ((!thread_ready || switch_channel_down_nosig(channel)) && !inuse) {
 			switch_mutex_unlock(rh->buffer_mutex);
 			break;
@@ -1705,17 +1902,34 @@ static void *SWITCH_THREAD_FUNC recording_thread(switch_thread_t *thread, void *
 				break;
 			}
 
+			if (held) {
+				switch_mutex_unlock(rh->buffer_mutex);
+				finish = 1;
+				goto select_audio;
+			}
 			/* the audio recorded at the old rate has drained, so the change takes effect here */
 			rh->fh->native_rate = boundary.rate;
 			switch_buffer_toss(rh->rate_buffer, sizeof(boundary));
 		}
 
-		bytes = switch_buffer_read(rh->thread_buffer, data, readlen);
+		if (rh->timing && held >= RECORD_LOOKAHEAD * rh->timing->bytes) {
+			switch_mutex_unlock(rh->buffer_mutex);
+			finish = 1;
+			goto select_audio;
+		}
+		bytes = switch_buffer_read(rh->thread_buffer, data + held, readlen);
 		samples = bytes / 2 / channels;
 		rh->bytes_out += bytes;
 
 		switch_mutex_unlock(rh->buffer_mutex);
 
+		if (rh->timing) {
+			held += bytes;
+		select_audio:
+			samples = record_prefix(rh->timing, data, held, &used, finish) / 2 / channels;
+			if (!samples) continue;
+		}
+	write_audio:
 		if (switch_core_file_write(rh->fh, data, &samples) != SWITCH_STATUS_SUCCESS) {
 			switch_time_t now = switch_micro_time_now();
 
@@ -1755,6 +1969,10 @@ static void *SWITCH_THREAD_FUNC recording_thread(switch_thread_t *thread, void *
 				break;
 			}
 		} else {
+			/* A held prefix can drain across many writes after the queue is empty. */
+			if (rh->timing && rh->close_timeout_ms > 0 && samples) {
+				switch_atomic_inc(&rh->timing->completed_batches);
+			}
 			/* Consecutive, so a recovered write clears the tally. */
 			rh->write_errors = 0;
 			rh->first_write_error = 0;
@@ -1804,6 +2022,60 @@ static void record_helper_post_process(struct record_helper *rh, switch_core_ses
 
 }
 
+static switch_bool_t record_callback(switch_media_bug_t *bug, void *user_data, switch_abc_type_t type);
+int record_observe(switch_media_bug_t *b, switch_frame_t *f, uint32_t flags, uint32_t ts, uint32_t ss, uint16_t seq, int replaced)
+{
+	struct record_helper *rh;
+	struct record_timing *t;
+	switch_timer_t *tm;
+	int exclude = 0;
+	if (b->callback != record_callback || !b->user_data) return 0;
+	rh = b->user_data;
+	if (!(t = rh->timing)) return 0;
+	tm = switch_core_media_get_timer(b->session, SWITCH_MEDIA_TYPE_AUDIO);
+	switch_mutex_lock(t->mutex);
+	if (replaced || !tm || switch_test_flag(b, SMBF_MASK)) t->bypass = 1;
+	if (!t->bypass) {
+		struct record_epoch *e = &t->epoch;
+		if (e->ready && (e->timer != tm || t->count >= 50)) e->ready = 0;
+		if (e->ready && !(flags & SFF_CNG)) {
+			uint32_t delta = ts - e->ts;
+			uint32_t advance = record_distance(delta, t->step, (uint16_t)(seq - e->seq));
+			uint32_t distance = t->opening_steps + advance;
+			if (!(flags & SFF_RAW_RTP) || (flags & SFF_PLC) || ss != e->ssrc || !advance ||
+				distance > e->fill + 1 + t->count || f->channels != 1 ||
+				f->datalen != t->bytes / 2 || f->datalen > 1920) {
+				e->ready = 0;
+			} else {
+				if (distance <= e->fill) {
+					/* Validate adjacent packets, but count elapsed media from
+					 * the original boundary even across regenerated sequences. */
+					e->seq = seq;
+					e->ts = ts;
+					t->opening_steps = distance;
+					exclude = 1;
+				} else {
+					/* Resolve all opening slots once, relative to the recording
+					 * boundary, not the last excluded packet. Preserve true loss. */
+					uint32_t lost = distance - e->fill - 1;
+					uint32_t j;
+					for (j = lost; j < t->count; j++) {
+						if (t->opening_repeats) {
+							t->state[j] = CONFIRMED_REPEAT;
+							t->opening_repeats--;
+						} else {
+							t->state[j] = POSSIBLE_FILL;
+						}
+					}
+					e->ready = 0;
+				}
+			}
+		}
+		observe_interval(t, f, flags, ts, ss, seq, tm->samplecount, exclude);
+	}
+	switch_mutex_unlock(t->mutex);
+	return exclude;
+}
 static switch_bool_t record_callback(switch_media_bug_t *bug, void *user_data, switch_abc_type_t type)
 {
 	switch_core_session_t *session = switch_core_media_bug_get_session(bug);
@@ -1843,6 +2115,11 @@ static switch_bool_t record_callback(switch_media_bug_t *bug, void *user_data, s
 
 			/* Check if recording is transferred from another session */
 			transfer_pending = (rh->transfer_from_session && rh->transfer_from_session != rh->recording_session);
+			if (transfer_pending && rh->timing) {
+				switch_mutex_lock(rh->timing->mutex);
+				rh->timing->bypass = 1;
+				switch_mutex_unlock(rh->timing->mutex);
+			}
 			thread_ready = rh->thread_ready;
 			switch_mutex_unlock(rh->flag_mutex);
 
@@ -1961,6 +2238,18 @@ static switch_bool_t record_callback(switch_media_bug_t *bug, void *user_data, s
 					switch_mutex_unlock(rh->flag_mutex);
 					if (ready) break;
 					switch_yield(10000);
+				}
+			}
+
+			/* Only a ready worker can resolve the intervals marked by the producer. */
+			if (rh->timing) {
+				switch_mutex_lock(rh->flag_mutex);
+				thread_ready = rh->thread_ready && rh->thread_buffer;
+				switch_mutex_unlock(rh->flag_mutex);
+				if (!thread_ready) {
+					switch_mutex_lock(rh->timing->mutex);
+					rh->timing->bypass = 1;
+					switch_mutex_unlock(rh->timing->mutex);
 				}
 			}
 
@@ -2136,16 +2425,18 @@ static switch_bool_t record_callback(switch_media_bug_t *bug, void *user_data, s
 						int stalled_ms = 0, total_ms = 0;
 						int max_total_ms = rh->close_timeout_ms * 10;
 						switch_size_t last_inuse = record_buffer_inuse(rh);
+						uint32_t completed = rh->timing ? switch_atomic_read(&rh->timing->completed_batches) : 0;
 
 						/* The budget measures lack of *progress*, not elapsed time.  A
 						 * thread draining a backlog to a slow-but-working recorder is
 						 * doing exactly what this join exists to allow, and cutting it
-						 * off would discard audio already captured.  Only a queue that
-						 * has stopped shrinking means the writer is wedged.  The total
+						 * off would discard audio already captured.  Check both queue drain
+						 * and successful writes of already dequeued audio.  The total
 						 * cap is the backstop, so trickling progress cannot hold the
 						 * channel up indefinitely either. */
 						while (!switch_atomic_read(&rh->thread_done) && stalled_ms < rh->close_timeout_ms && total_ms < max_total_ms) {
 							switch_size_t inuse;
+							uint32_t written;
 
 							switch_yield(10000);
 							stalled_ms += 10;
@@ -2153,10 +2444,12 @@ static switch_bool_t record_callback(switch_media_bug_t *bug, void *user_data, s
 
 							inuse = record_buffer_inuse(rh);
 
-							if (inuse < last_inuse) {
+							written = rh->timing ? switch_atomic_read(&rh->timing->completed_batches) : 0;
+							if (inuse < last_inuse || written != completed) {
 								stalled_ms = 0;
 							}
 
+							completed = written;
 							last_inuse = inuse;
 						}
 
@@ -2362,6 +2655,13 @@ static switch_bool_t record_callback(switch_media_bug_t *bug, void *user_data, s
 							}
 						}
 
+						if (rh->timing &&
+							(dropped || mask || frame.channels != 2 || frame.datalen != rh->timing->bytes ||
+							 frame.rate != rh->timing->bytes * 50 / 4)) {
+							switch_mutex_lock(rh->timing->mutex);
+							rh->timing->bypass = 1;
+							switch_mutex_unlock(rh->timing->mutex);
+						}
 						switch_buffer_write(tb, mask ? null_data : data, frame.datalen);
 						switch_mutex_unlock(rh->buffer_mutex);
 
@@ -3948,6 +4248,27 @@ SWITCH_DECLARE(switch_status_t) switch_ivr_record_session_event(switch_core_sess
 	const char *file_open_arg = NULL;
 	switch_event_t *file_params = NULL;
 	int have_recording_file_param_override = 0;
+	struct record_epoch history = {0};
+	if (recording_var_true(channel, vars, "RECORD_CORRECT_TIMING") && session->record_epoch_mutex) {
+		switch_mutex_lock(session->record_epoch_mutex);
+		history = session->record_epoch;
+		switch_mutex_unlock(session->record_epoch_mutex);
+		if (history.ready == 8 && history.timer) {
+			switch_time_t elapsed = switch_mono_micro_time_now() - history.last;
+			int ticks = (int)((elapsed + 5000) / 20000);
+			/* Before the first missing read, keep the anchor but exclude no packets. */
+			if (!history.fill) {
+				if (elapsed < 0 || elapsed > 20000) history.ready = 0;
+			} else if (elapsed < 15000 || elapsed > 1015000 || abs(ticks - (int)history.fill) > 1)
+				history.ready = 0;
+			else {
+				if (ticks < (int)history.fill) history.fill = ticks;
+				if (!history.phase) history.fill--;
+				/* A partial interval is also a zero-exclusion start. */
+			}
+		} else
+			history.ready = 0;
+	}
 
 	if ((p = get_recording_var(channel, vars, "RECORD_HANGUP_ON_ERROR"))) {
 		hangup_on_error = switch_true(p);
@@ -4598,8 +4919,21 @@ SWITCH_DECLARE(switch_status_t) switch_ivr_record_session_event(switch_core_sess
 			file_open_path, channels, rh->stereo, rh->stereo_swap, recording_override_label);
 	}
 
-	if ((status = switch_core_media_bug_add(session, "session_record", file,
-											record_callback, rh, to, flags, &bug)) != SWITCH_STATUS_SUCCESS) {
+	if (recording_var_true(channel, vars, "RECORD_CORRECT_TIMING") && !rh->native && rh->stereo && !rh->stereo_swap &&
+		(flags & SMBF_READ_STREAM) && !(flags & SMBF_WRITE_STREAM) && !rh->silence_threshold &&
+		!rh->initial_timeout_ms && !rh->final_timeout_ms && read_impl.microseconds_per_packet == 20000 &&
+		fh->samplerate == 16000 && read_impl.number_of_channels == 1 && read_impl.samples_per_second >= 8000 &&
+		(read_impl.actual_samples_per_second == 16000 || read_impl.actual_samples_per_second == 48000) &&
+		!switch_test_flag(fh, SWITCH_FILE_WRITE_APPEND) && strlen(file) > 4 &&
+		!strcasecmp(file + strlen(file) - 4, ".wav")) {
+		rh->timing = switch_core_alloc(rh->helper_pool, sizeof(*rh->timing));
+		rh->timing->bytes = 4 * read_impl.actual_samples_per_second / 50;
+		rh->timing->step = read_impl.samples_per_second / 50;
+		if (history.ready && history.step == rh->timing->step) rh->timing->epoch = history;
+		switch_mutex_init(&rh->timing->mutex, SWITCH_MUTEX_NESTED, rh->helper_pool);
+	}
+	if ((status = switch_core_media_bug_add(session, "session_record", file, record_callback, rh, to, flags, &bug)) !=
+		SWITCH_STATUS_SUCCESS) {
 		if (switch_channel_ready(channel)) {
 			switch_log_printf(SWITCH_CHANNEL_SESSION_LOG(session), SWITCH_LOG_ERROR, "Error adding media bug for file %s\n", file);
 		} else {

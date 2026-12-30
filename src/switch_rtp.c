@@ -636,6 +636,7 @@ struct switch_rtp {
 	uint32_t recovering_stream;
 
 	uint32_t hot_hits;
+	int record_before_wait;
 	uint32_t sync_packets;
 	int rtcp_interval;
 	int rtcp_sent_packets;
@@ -10031,6 +10032,9 @@ SWITCH_DECLARE(void) switch_rtp_set_cng_pt(switch_rtp_t *rtp_session, switch_pay
 	rtp_session->flags[SWITCH_RTP_FLAG_AUTO_CNG] = 1;
 }
 
+/* 1: read before the timer wait, -1: not pre-read, 0: unsupported. */
+int record_packet_phase(switch_rtp_t *r) { return r ? r->record_before_wait : 0; }
+
 SWITCH_DECLARE(switch_timer_t *) switch_rtp_get_media_timer(switch_rtp_t *rtp_session)
 {
 
@@ -13608,6 +13612,11 @@ static int rtp_common_read(switch_rtp_t *rtp_session, switch_payload_t *payload_
 			}
 		}
 
+		rtp_session->record_before_wait =
+			!rtp_session->jb && rtp_session->flags[SWITCH_RTP_FLAG_USE_TIMER] &&
+					(rtp_session->flags[SWITCH_RTP_FLAG_AUTOFLUSH] || rtp_session->flags[SWITCH_RTP_FLAG_STICKY_FLUSH])
+				? (read_pretriggered ? 1 : -1)
+				: 0;
 		rtp_session->stats.read_count++;
 
 	recvfrom:

@@ -87,6 +87,12 @@ typedef enum {
 	SSF_MEDIA_BUG_TAP_ONLY = (1 << 10)
 } switch_session_flag_t;
 
+struct record_epoch {
+	uint32_t ssrc, ts, step, ready, fill, tick;
+	uint16_t seq, phase;
+	switch_time_t last;
+	switch_timer_t *timer;
+};
 struct switch_core_session {
 	switch_memory_pool_t *pool;
 	switch_thread_t *thread;
@@ -188,7 +194,67 @@ struct switch_core_session {
 	switch_buffer_t *text_line_buffer;
 	switch_mutex_t *text_mutex;
 	const char *external_id;
+	struct record_epoch record_epoch;
+	switch_mutex_t *record_epoch_mutex;
 };
+
+/* Retain the last eight read phases to distinguish a complete missing
+ * interval from a packet that arrived during the timer wait. */
+static inline void switch_core_session_record_epoch_update(switch_core_session_t *session, uint32_t flags, uint32_t ts, uint32_t ss, uint16_t seq,
+								switch_time_t now, int phase)
+{
+	struct record_epoch *e = &session->record_epoch;
+	uint32_t step = session->read_impl.samples_per_second / 50;
+	switch_timer_t *tm = NULL;
+	uint32_t intervals;
+	uint16_t packets;
+	switch_time_t error;
+	if (!session->record_epoch_mutex) return;
+	if (!(flags & SFF_CNG) && (flags & SFF_RAW_RTP) && ss)
+		tm = switch_core_media_get_timer(session, SWITCH_MEDIA_TYPE_AUDIO);
+
+	/* The reader owns the codec lock. Only hold the snapshot lock for
+	 * the history update, never across a media call or file operation. */
+	switch_mutex_lock(session->record_epoch_mutex);
+	if (session->read_impl.microseconds_per_packet != 20000 || !step ||
+		(flags & (SFF_PLC | SFF_NOT_AUDIO | SFF_RTCP))) {
+		e->ready = 0;
+		goto done;
+	}
+	if (flags & SFF_CNG) {
+		if (e->ready && ++e->fill > 50) e->ready = 0;
+		goto done;
+	}
+	if (!tm) {
+		e->ready = 0;
+		goto done;
+	}
+	/* Missing reads may preserve, but never establish, a timing reference.
+	 * A forwarder can omit intervals before numbering its packets. */
+	intervals = e->fill + 1;
+	packets = (uint16_t)(seq - e->seq);
+	error = now - e->last - (switch_time_t)intervals * 20000;
+	if (!e->ready || (e->fill && (e->ready != 8 || e->fill > 20)) ||
+		e->timer != tm || e->ssrc != ss || step != e->step || !packets || packets > intervals ||
+		tm->samplecount - e->tick != step * intervals || ts - e->ts != step * intervals ||
+		error < -10000 || error > 10000)
+		e->ready = 1;
+	else if (e->ready < 8)
+		e->ready++;
+	if (e->ready == 1) e->phase = 0;
+	if (!phase) e->ready = 0;
+	e->phase = ((e->phase << 1) | (phase > 0)) & 255;
+	e->ssrc = ss;
+	e->ts = ts;
+	e->seq = seq;
+	e->step = step;
+	e->fill = 0;
+	e->last = now;
+	e->timer = tm;
+	e->tick = tm->samplecount;
+done:
+	switch_mutex_unlock(session->record_epoch_mutex);
+}
 
 struct switch_media_bug {
 	switch_buffer_t *raw_write_buffer;

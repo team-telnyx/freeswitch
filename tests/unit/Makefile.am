@@ -24,6 +24,7 @@ noinst_PROGRAMS += test_transfer_handoff_window
 
 # Regression: a ceiling discard must keep the stream position.
 noinst_PROGRAMS += test_record_rate_boundary
+noinst_PROGRAMS += test_record_timing
 
 # Far-end DTX across a bridge: no generated fill between forwarded silence descriptors.
 noinst_PROGRAMS += switch_ivr_bridge_dtx

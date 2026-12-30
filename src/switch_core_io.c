@@ -66,6 +66,8 @@ SWITCH_DECLARE(void) switch_core_gen_encoded_silence(unsigned char *data, const 
 
 }
 
+extern int record_packet_phase(switch_rtp_t *r);
+
 SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_session_t *session, switch_frame_t **frame, switch_io_flag_t flags,
 															   int stream_id)
 {
@@ -81,6 +83,8 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 	 * session->read_codec->mutex to unlock can yield NULL. */
 	switch_mutex_t *read_codec_mutex = NULL;
 	switch_time_t short_since = 0;
+	int read_replaced = 0;
+	uint32_t observed_seq = 0, observed_ts = 0, observed_ss = 0, observed_flags = 0;
 
 	switch_assert(session != NULL);
 
@@ -288,6 +292,12 @@ SWITCH_DECLARE(switch_status_t) switch_core_session_read_frame(switch_core_sessi
 	}
 
 cnt_with_cng:
+	observed_seq = (*frame)->seq;
+	observed_ts = (*frame)->timestamp;
+	observed_ss = (*frame)->ssrc;
+	observed_flags = (*frame)->flags;
+	switch_core_session_record_epoch_update(session, observed_flags, observed_ts, observed_ss, observed_seq, switch_mono_micro_time_now(),
+						record_packet_phase(switch_core_media_get_rtp_session(session, SWITCH_MEDIA_TYPE_AUDIO)));
 	/* audio the far end sent, for the native DTX hold-off: not CNG, PLC or other generated frames */
 	if ((*frame)->datalen && !((*frame)->flags & (SFF_CNG | SFF_PLC | SFF_NOT_AUDIO | SFF_RTCP)) && session->read_codec &&
 		switch_test_flag(switch_core_session_get_read_codec(session), SWITCH_CODEC_FLAG_NATIVE_DTX)) {
@@ -822,6 +832,8 @@ cnt_with_cng:
 				if (switch_test_flag(bp, SMBF_READ_REPLACE)) {
 					do_bugs = 0;
 					if (bp->callback) {
+						/* A callback can mix into the original buffer in place. */
+						read_replaced = 1;
 						bp->read_replace_frame_in = read_frame;
 						bp->read_replace_frame_out = read_frame;
 						bp->read_demux_frame = NULL;
@@ -905,7 +917,12 @@ cnt_with_cng:
 				}
 
 				if (bp->ready && switch_test_flag(bp, SMBF_READ_STREAM)) {
+					extern int record_observe(switch_media_bug_t *, switch_frame_t *, uint32_t, uint32_t, uint32_t, uint16_t, int);
+					int exclude;
+
 					switch_mutex_lock(bp->read_mutex);
+					exclude = record_observe(bp, read_frame, observed_flags, observed_ts, observed_ss, observed_seq,
+											 read_replaced || bp->read_demux_frame || read_demux_data);
 					if (bp->read_demux_frame) {
 						/* Bug has its own demux — unmerge only its own */
 						uint8_t data[SWITCH_RECOMMENDED_BUFFER_SIZE];
@@ -924,7 +941,13 @@ cnt_with_cng:
 						/* Pre-computed unmerged frame for bugs without SMBF_EXT_NO_READ_DEMUX */
 						switch_buffer_write(bp->raw_read_buffer, read_demux_data, read_frame->datalen);
 					} else {
-						switch_buffer_write(bp->raw_read_buffer, read_frame->data, read_frame->datalen);
+						if (exclude) {
+							int16_t fill[960];
+							memset(fill, -1, read_frame->datalen);
+							switch_buffer_write(bp->raw_read_buffer, fill, read_frame->datalen);
+						} else {
+							switch_buffer_write(bp->raw_read_buffer, read_frame->data, read_frame->datalen);
+						}
 					}
 
 					if (bp->callback) {
