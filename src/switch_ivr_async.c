@@ -1192,6 +1192,8 @@ struct record_timing {
 	unsigned opening_repeats, opening_steps;
 	switch_mutex_t *mutex;
 	uint32_t step, bytes, ssrc, ts, tick, count, first, oldest, blanks, skipped;
+	switch_timer_t *timer;
+	switch_time_t last_read;
 	uint16_t seq;
 	int bypass;
 	unsigned char state[RECORD_TRACK];
@@ -1210,18 +1212,32 @@ static uint32_t record_distance(uint32_t delta, uint32_t step, uint16_t packets)
 }
 
 static void observe_interval(struct record_timing *t, switch_frame_t *f, uint32_t flags, uint32_t ts, uint32_t ss,
-							 uint16_t seq, uint32_t tick, int exclude)
+							 uint16_t seq, switch_timer_t *timer, int exclude, uint32_t opening_distance)
 {
-	uint32_t i = t->count, delta = ts - t->ts, same_tick = tick == t->tick, j;
+	uint32_t i = t->count, delta = ts - t->ts, tick = timer->samplecount, advance = tick - t->tick, j;
+	switch_time_t now = switch_mono_micro_time_now();
+	int same_tick;
 	const int16_t *x = f->data;
 	if (t->bypass) return;
+	/* An unpaced soft timer resync can round one tick either way during RTP catch-up. */
+	if (t->timer == timer && timer->last_samplecount == tick && timer->samples == t->step &&
+		(advance == t->step || t->tick - tick == t->step) &&
+		now >= t->last_read && now - t->last_read < 10000 &&
+		(flags & SFF_RAW_RTP) && !(flags & (SFF_CNG | SFF_PLC | SFF_NOT_AUDIO | SFF_RTCP)) &&
+		ss) {
+		uint32_t distance = t->ssrc == ss ? record_distance(delta, t->step, (uint16_t)(seq - t->seq)) : opening_distance;
+		if (distance && distance <= 21) advance = 0;
+	}
+	same_tick = !advance;
 	if (i == UINT32_MAX || i - t->first >= RECORD_TRACK || !tick ||
-		(i && ((tick - t->tick) % t->step || (tick - t->tick) / t->step > 500)) || (!ss && !(flags & SFF_CNG)) ||
+		(i && (advance % t->step || advance / t->step > 500)) || (!ss && !(flags & SFF_CNG)) ||
 		f->channels != 1 || f->datalen != t->bytes / 2) {
 		t->bypass = 1;
 		return;
 	}
-	if (i && !same_tick) t->skipped += (tick - t->tick) / t->step - 1;
+	if (i && !same_tick) t->skipped += advance / t->step - 1;
+	t->last_read = now;
+	t->timer = timer;
 	if (same_tick && t->skipped) {
 		t->skipped--;
 		same_tick = 0;
@@ -2037,6 +2053,7 @@ int record_observe(switch_media_bug_t *b, switch_frame_t *f, uint32_t flags, uin
 	if (replaced || !tm || switch_test_flag(b, SMBF_MASK)) t->bypass = 1;
 	if (!t->bypass) {
 		struct record_epoch *e = &t->epoch;
+		uint32_t opening_distance = 0;
 		if (e->ready && (e->timer != tm || t->count >= 50)) e->ready = 0;
 		if (e->ready && !(flags & SFF_CNG)) {
 			uint32_t delta = ts - e->ts;
@@ -2047,6 +2064,7 @@ int record_observe(switch_media_bug_t *b, switch_frame_t *f, uint32_t flags, uin
 				f->datalen != t->bytes / 2 || f->datalen > 1920) {
 				e->ready = 0;
 			} else {
+				opening_distance = advance;
 				if (distance <= e->fill) {
 					/* Validate adjacent packets, but count elapsed media from
 					 * the original boundary even across regenerated sequences. */
@@ -2071,7 +2089,7 @@ int record_observe(switch_media_bug_t *b, switch_frame_t *f, uint32_t flags, uin
 				}
 			}
 		}
-		observe_interval(t, f, flags, ts, ss, seq, tm->samplecount, exclude);
+		observe_interval(t, f, flags, ts, ss, seq, tm, exclude, opening_distance);
 	}
 	switch_mutex_unlock(t->mutex);
 	return exclude;

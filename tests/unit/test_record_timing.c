@@ -3,7 +3,7 @@
 #include <test/switch_test.h>
 #include "private/switch_core_pvt.h"
 
-enum scenario { START, OPEN_LOSS, LATE_LOSS, AFTER_FIRST, MIXED, TWICE, COINCIDENT, FORWARDED, FORWARDED_START, FORWARDED_LATE, FORWARDED_EARLY, COMBINED, LONG_STALL, REPLACED, SYNC, NO_REFERENCE, PRIOR_LOSS, PRIOR_DELAY, PRIOR_FORWARD,
+enum scenario { START, OPEN_LOSS, LATE_LOSS, AFTER_FIRST, MIXED, TWICE, COINCIDENT, FORWARDED, FORWARDED_START, FORWARDED_LATE, FORWARDED_EARLY, COMBINED, LONG_STALL, RESYNC, RESYNC_LOSS, PACED, PACED_FORWARD, UNVERIFIED, RESET_CLOCK, CHANGE_SOURCE, OPEN_RESYNC, REPLACED, SYNC, NO_REFERENCE, PRIOR_LOSS, PRIOR_DELAY, PRIOR_FORWARD,
 	PRIOR_COLD, PRIOR_CLOCK, PRIOR_SOURCE, PRIOR_ELAPSED };
 static switch_endpoint_interface_t *endpoint;
 
@@ -89,7 +89,7 @@ static void *SWITCH_THREAD_FUNC hold_reader(switch_thread_t *thread, void *arg)
 
 static int check_window(enum scenario mode, int concurrent)
 {
-	switch_core_session_t *session = switch_core_session_request(endpoint, SWITCH_CALL_DIRECTION_INBOUND, SOF_NONE, NULL);
+	switch_core_session_t *session = switch_core_session_request(endpoint, SWITCH_CALL_DIRECTION_INBOUND, SOF_NO_LIMITS, NULL);
 	switch_memory_pool_t *pool;
 	switch_channel_t *channel;
 	switch_media_handle_t *mh;
@@ -106,6 +106,7 @@ static int check_window(enum scenario mode, int concurrent)
 	int recording = 0, ok = 0;
 	int16_t expected[230], pcm[640];
 	unsigned count = 0, forwarded_gaps = 0;
+	int clock_case = mode >= RESYNC && mode <= CHANGE_SOURCE;
 	int bursts = mode == COINCIDENT || mode == FORWARDED || mode == COMBINED;
 	int opening = mode == PRIOR_DELAY || mode == LATE_LOSS || mode == AFTER_FIRST || mode == FORWARDED_LATE || mode == FORWARDED_EARLY;
 	unsigned delayed_start = mode == FORWARDED_EARLY ? 6 : 5;
@@ -176,15 +177,15 @@ static int check_window(enum scenario mode, int concurrent)
 		e->ssrc = 7;
 		e->timer = timer;
 		e->phase = 255;
-		e->fill = mode == REPLACED || mode == SYNC || opening ? 5 : 0;
+		e->fill = mode == OPEN_RESYNC ? 15 : mode == REPLACED || mode == SYNC || opening ? 5 : 0;
 		e->last = switch_mono_micro_time_now() - 20000 * e->fill;
 	}
 	if (!recording && switch_ivr_record_session_event(session, path, 0, NULL, NULL) != SWITCH_STATUS_SUCCESS) goto done;
 	recording = 1;
 	/* Move the first real loss through the recording boundary and
 	 * verify that repeated gaps reserve separate concealment intervals. */
-	for (i = 0; i < (mode == LONG_STALL ? 230 : bursts ? 77 : 32); i++) {
-		int anchor = mode == MIXED || mode == TWICE || bursts;
+	for (i = 0; i < (mode == LONG_STALL ? 230 : mode == OPEN_RESYNC ? 44 : bursts ? 77 : 32); i++) {
+		int anchor = mode == MIXED || mode == TWICE || bursts || clock_case;
 		int delayed = mode != REPLACED && mode != SYNC;
 		unsigned resume = 10 + anchor;
 		unsigned last_gap = resume + (mode == AFTER_FIRST || mode == TWICE);
@@ -209,6 +210,36 @@ static int check_window(enum scenario mode, int concurrent)
 			lost = i == 7;
 			catchup = i > 10 && i <= 20;
 		}
+		if (mode == PACED_FORWARD) {
+			/* A paced forward sync must not consume the earlier fill. */
+			gap = i == 1;
+			lost = catchup = 0;
+			if (i == 15) {
+				switch_yield(20000);
+				timer->last_samplecount = tick + 320;
+			}
+		} else if (clock_case) {
+			/* Two unpaced reads per resync. The first pair moves the clock
+			 * back one interval; the second moves it forward one. */
+			gap = i >= 1 && i <= (mode == RESYNC_LOSS ? 5 : 4);
+			catchup = i == 15 || i == 16 || i == 26 || i == 27;
+			lost = mode == RESYNC_LOSS && i == 15;
+			if (i == 15) {
+				if (mode == PACED) switch_yield(20000);
+				tick -= mode == RESET_CLOCK ? 3200 : 320;
+			}
+			if (i == 26) tick += 320;
+			if (catchup && mode != UNVERIFIED) timer->last_samplecount = tick;
+		}
+		if (mode == OPEN_RESYNC) {
+			/* Five fill reads, fifteen excluded packets, then eligible speech. */
+			gap = i < 5;
+			lost = 0;
+			catchup = i == 14 || i == 15 || i == 18 || i == 19 || (i >= 22 && i < 38);
+			if (i == 14) tick -= 320;
+			if (i == 18) tick += 320;
+			if (catchup) timer->last_samplecount = tick;
+		}
 		if (lost) seq += mode == COMBINED ? 2 : 1;
 		if (!gap) seq++;
 		if (!catchup) tick += 320;
@@ -224,16 +255,17 @@ static int check_window(enum scenario mode, int concurrent)
 		 * retaining the timestamps of the surviving media. */
 		if (lost && mode >= FORWARDED && mode <= COMBINED) forwarded_gaps++;
 		src.frame.seq = seq - forwarded_gaps;
-		src.frame.ssrc = 7;
+		src.frame.ssrc = mode == CHANGE_SOURCE && i >= 15 ? 8 : 7;
 		src.frame.data = src.audio;
 		src.frame.buflen = src.frame.datalen = sizeof(src.audio);
 		for (j = 0; j < 320; j++) src.audio[j] = gap ? -1 : sample;
 		if (switch_core_session_read_frame(session, &out, SWITCH_IO_FLAG_NONE, 0) != SWITCH_STATUS_SUCCESS) goto done;
+		if (mode == OPEN_RESYNC && i < 20) continue;
 		if (opening && i >= delayed_start && i < 10) continue;
 		if (lost && mode == COMBINED) expected[count++] = -1;
 		if (lost) expected[count++] = -1;
 		if (!gap) expected[count++] = mode == REPLACED ? 9000 : sample;
-		else if (mode == NO_REFERENCE || mode >= PRIOR_COLD) expected[count++] = -1;
+		else if ((clock_case && mode >= PACED) || mode == NO_REFERENCE || mode >= PRIOR_COLD) expected[count++] = -1;
 	}
 	recording = 0;
 	if (switch_ivr_stop_record_session(session, path) != SWITCH_STATUS_SUCCESS) goto done;
@@ -295,6 +327,14 @@ FST_CORE_BEGIN("./conf_async")
 			fst_check(check_recording(FORWARDED_EARLY));
 			fst_check(check_recording(COMBINED));
 			fst_check(check_recording(LONG_STALL));
+			fst_check(check_recording(RESYNC));
+			fst_check(check_recording(RESYNC_LOSS));
+			fst_check(check_recording(OPEN_RESYNC));
+			fst_check(check_recording(PACED));
+			fst_check(check_recording(PACED_FORWARD));
+			fst_check(check_recording(UNVERIFIED));
+			fst_check(check_recording(RESET_CLOCK));
+			fst_check(check_recording(CHANGE_SOURCE));
 			fst_check(check_recording(REPLACED));
 			fst_check(check_recording(SYNC));
 			fst_check(check_recording(NO_REFERENCE));
